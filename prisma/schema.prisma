@@ -34,6 +34,7 @@ enum OrderStatus {
 }
 
 enum OrderItemStatus {
+  ORDER_PLACED
   PREPARING
   READY
   DELIVERED
@@ -147,7 +148,8 @@ model Customer {
 
 model StaffAssignment {
   id             String @id @default(uuid())
-  userId         String
+  // One branch per staff member (§6.9 of the master design): a user has at most one assignment row.
+  userId         String @unique
   branchId       String
   waiterStatus   WaiterStatus?
   activeOrders   Int @default(0)
@@ -374,7 +376,7 @@ model OrderItem {
   quantity     Int
   unitPrice    Decimal @db.Decimal(10, 2)
   lineTotal    Decimal @db.Decimal(10, 2)
-  status       OrderItemStatus @default(PREPARING)
+  status       OrderItemStatus @default(ORDER_PLACED)
   readyAt      DateTime?
   deliveredAt  DateTime?
   order        Order @relation(fields: [orderId], references: [id])

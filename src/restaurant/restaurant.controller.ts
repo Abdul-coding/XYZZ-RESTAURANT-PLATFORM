@@ -308,7 +308,7 @@ export class RestaurantController {
   @ApiOperation({ summary: 'Branches the signed-in staff member can use', description: 'Admins receive every active branch. Managers receive only the branches they are assigned to.' })
   @ApiOkResponse({ type: ApiSuccessResponseDto })
   @ApiUnauthorizedResponse({ type: ApiErrorResponseDto })
-  @Roles(UserRole.ADMIN, UserRole.MANAGER) @Get('admin/me/branches')
+  @Roles(UserRole.ADMIN, UserRole.MANAGER, UserRole.CHEF) @Get('admin/me/branches')
   myBranches(@Req() req: StaffRequest) {
     return this.service.myBranches(req.user!);
   }
@@ -344,7 +344,7 @@ export class RestaurantController {
   @ApiUnauthorizedResponse({ type: ApiErrorResponseDto })
   @ApiForbiddenResponse({ type: ApiErrorResponseDto })
   @Roles(UserRole.CHEF) @Patch('kitchen/orders/:id/start')
-  start(@Param('id') id: string) { return this.service.startOrder(id); }
+  start(@Param('id') id: string, @Req() req: StaffRequest) { return this.service.startOrder(id, req.user!); }
 
   @ApiBearerAuth('jwt')
   @ApiOperation({ summary: 'Mark order item ready', description: 'Chef-only item-level READY transition.' })
@@ -353,7 +353,7 @@ export class RestaurantController {
   @ApiUnauthorizedResponse({ type: ApiErrorResponseDto })
   @ApiForbiddenResponse({ type: ApiErrorResponseDto })
   @Roles(UserRole.CHEF) @Patch('kitchen/order-items/:id/ready')
-  ready(@Param('id') id: string) { return this.service.markReady(id); }
+  ready(@Param('id') id: string, @Req() req: StaffRequest) { return this.service.markReady(id, req.user!); }
 
   @ApiBearerAuth('jwt')
   @ApiOperation({ summary: 'Get current waiter assigned orders' })

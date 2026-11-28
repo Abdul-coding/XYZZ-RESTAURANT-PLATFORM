@@ -559,11 +559,21 @@ export class RestaurantService {
       orderBy: { createdAt: 'asc' },
     });
   }
-  async startOrder(orderId: string) {
+  async startOrder(orderId: string, actor: { sub: string; role: UserRole }) {
+    const existing = await this.prisma.order.findUnique({
+      where: { id: orderId }, include: { diningSession: { select: { branchId: true } } },
+    });
+    if (!existing) throw new NotFoundException({ code: 'ORDER_NOT_FOUND', message: 'Order not found' });
+    await this.assertBranchAccess(actor, existing.diningSession.branchId);
     const order = await this.prisma.$transaction(async (tx) => {
       const updated = await tx.order.update({
         where: { id: orderId },
         data: { status: OrderStatus.PREPARING, preparingStartedAt: new Date() },
+      });
+      // Queued items move with the order so item and order status stay in step.
+      await tx.orderItem.updateMany({
+        where: { orderId, status: OrderItemStatus.ORDER_PLACED },
+        data: { status: OrderItemStatus.PREPARING },
       });
       await this.audit.record({
         action: 'ORDER_PREPARING',
@@ -576,8 +586,21 @@ export class RestaurantService {
     this.events.publish(`session:${order.diningSessionId}`, 'order.preparing', order);
     return order;
   }
-  async markReady(itemId: string) {
+  async markReady(itemId: string, actor: { sub: string; role: UserRole }) {
+    const target = await this.prisma.orderItem.findUnique({
+      where: { id: itemId }, include: { order: { include: { diningSession: { select: { branchId: true } } } } },
+    });
+    if (!target) throw new NotFoundException({ code: 'ORDER_ITEM_NOT_FOUND', message: 'Order item not found' });
+    await this.assertBranchAccess(actor, target.order.diningSession.branchId);
     const item = await this.prisma.$transaction(async (tx) => {
+      const current = await tx.orderItem.findUnique({ where: { id: itemId }, select: { status: true } });
+      if (!current) throw new NotFoundException({ code: 'ORDER_ITEM_NOT_FOUND', message: 'Order item not found' });
+      if (current.status !== OrderItemStatus.PREPARING) {
+        throw new BadRequestException({
+          code: 'ITEM_NOT_PREPARING',
+          message: 'Start the order before marking its items ready',
+        });
+      }
       const updated = await tx.orderItem.update({
         where: { id: itemId }, data: { status: OrderItemStatus.READY, readyAt: new Date() },
         include: { order: true },
@@ -948,6 +971,13 @@ export class RestaurantService {
 
   async createUser(dto: CreateUserDto) {
     const { password, branchId, ...user } = dto;
+    // Master design §6.9: Manager, Chef and Waiter belong to exactly one branch; Admin has none.
+    if (dto.role === UserRole.ADMIN && branchId) {
+      throw new BadRequestException({ code: 'ADMIN_NO_BRANCH', message: 'Admins are platform-wide and cannot be assigned to a branch' });
+    }
+    if (dto.role !== UserRole.ADMIN && !branchId) {
+      throw new BadRequestException({ code: 'BRANCH_REQUIRED', message: 'Manager, chef and waiter must belong to one branch' });
+    }
     return this.prisma.user.create({
       data: {
         ...user,
@@ -1074,7 +1104,7 @@ export class RestaurantService {
   private async assertBranchAccess(actor: { sub: string; role: UserRole }, branchId: string) {
     const branch = await this.prisma.branch.findFirst({ where: { id: branchId, deletedAt: null } });
     if (!branch) throw new NotFoundException({ code: 'NOT_FOUND', message: 'Branch not found' });
-    if (actor.role !== UserRole.MANAGER) return;
+    if (actor.role !== UserRole.MANAGER && actor.role !== UserRole.CHEF) return;
     const assignment = await this.prisma.staffAssignment.findUnique({
       where: { userId_branchId: { userId: actor.sub, branchId } },
       select: { id: true },
