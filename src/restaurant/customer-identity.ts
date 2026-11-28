@@ -16,6 +16,7 @@ export type CustomerMatch = {
   id: string;
   phone: string | null;
   email: string | null;
+  isBlocked?: boolean;
 };
 
 export function normalizeIdentity(input: IdentityInput): NormalizedIdentity {

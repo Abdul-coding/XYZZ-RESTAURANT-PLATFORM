@@ -41,6 +41,9 @@ export class CheckoutService {
         message: 'Identify the customer with phone or email before checkout',
       });
     }
+    if (this.customers) {
+      await this.customers.assertCustomerCanCheckout(session.customerId);
+    }
     if (session.branchId !== dto.branchId) throw new BadRequestException('Branch/session mismatch');
     if (dto.channel === PaymentChannel.WAITER_ASSISTED) {
       throw new BadRequestException('Use waiter assisted-orders for this payment path');

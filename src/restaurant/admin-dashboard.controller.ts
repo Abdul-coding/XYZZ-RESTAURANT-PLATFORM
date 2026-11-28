@@ -1,6 +1,6 @@
-import { Controller, Get, Query, Req } from '@nestjs/common';
+import { Body, Controller, Delete, Get, Param, ParseUUIDPipe, Patch, Query, Req } from '@nestjs/common';
 import {
-  ApiBearerAuth, ApiForbiddenResponse, ApiOkResponse, ApiOperation, ApiTags,
+  ApiBearerAuth, ApiBody, ApiForbiddenResponse, ApiOkResponse, ApiOperation, ApiTags,
   ApiUnauthorizedResponse,
 } from '@nestjs/swagger';
 import { Roles } from '../auth/auth.decorators';
@@ -8,8 +8,8 @@ import { StaffRequest } from '../auth/jwt-auth.guard';
 import { ApiErrorResponseDto, ApiSuccessResponseDto } from '../common/swagger.dto';
 import { UserRole } from '../generated/prisma/client';
 import {
-  AdminBillsQueryDto, AdminComplaintsQueryDto, AdminDateRangeQueryDto,
-  AdminPageQueryDto, AdminRatingsQueryDto, SalesByItemQueryDto,
+  AdminBillsQueryDto, AdminComplaintsQueryDto, AdminCustomersQueryDto, BlockCustomerDto,
+  AdminDateRangeQueryDto, AdminPageQueryDto, AdminRatingsQueryDto, SalesByItemQueryDto,
 } from './admin-dashboard.dto';
 import { AdminDashboardService } from './admin-dashboard.service';
 
@@ -62,5 +62,41 @@ export class AdminDashboardController {
   @Get('ratings')
   ratings(@Query() query: AdminRatingsQueryDto, @Req() req: StaffRequest) {
     return this.dashboard.ratings(req.user!, query);
+  }
+
+  @ApiOperation({
+    summary: 'List customers',
+    description: 'Search by name, phone, or email. Newest customers first. Managers only see customers who visited their branch. Soft-deleted customers are hidden.',
+  })
+  @ApiOkResponse({ type: ApiSuccessResponseDto })
+  @Get('customers')
+  listCustomers(@Query() query: AdminCustomersQueryDto, @Req() req: StaffRequest) {
+    return this.dashboard.listCustomers(req.user!, query);
+  }
+
+  @ApiOperation({
+    summary: 'Block or unblock a customer',
+    description: 'Platform-wide. Managers may only act on customers who visited their branch. Blocked customers cannot identify or check out.',
+  })
+  @ApiBody({ type: BlockCustomerDto })
+  @ApiOkResponse({ type: ApiSuccessResponseDto })
+  @Patch('customers/:id/block')
+  setCustomerBlocked(
+    @Param('id', ParseUUIDPipe) id: string,
+    @Body() dto: BlockCustomerDto,
+    @Req() req: StaffRequest,
+  ) {
+    return this.dashboard.setCustomerBlocked(req.user!, id, dto.blocked);
+  }
+
+  @ApiOperation({
+    summary: 'Soft-delete a customer',
+    description: 'Admin only. Hides the customer from all listings and frees phone/email for a new account.',
+  })
+  @ApiOkResponse({ type: ApiSuccessResponseDto })
+  @Roles(UserRole.ADMIN)
+  @Delete('customers/:id')
+  softDeleteCustomer(@Param('id', ParseUUIDPipe) id: string, @Req() req: StaffRequest) {
+    return this.dashboard.softDeleteCustomer(req.user!, id);
   }
 }

@@ -1,4 +1,6 @@
-import { Inject, Injectable } from '@nestjs/common';
+import {
+  ForbiddenException, Inject, Injectable, NotFoundException,
+} from '@nestjs/common';
 import { PrismaService } from '../database/prisma.service';
 import { EVENT_PUBLISHER, EventPublisher } from './event-publisher';
 import { IdentityInput, normalizeIdentity, resolveCustomerMatch } from './customer-identity';
@@ -15,12 +17,22 @@ export class CustomerService {
     const session = await this.requireSession(sessionId, token);
     const identity = normalizeIdentity(dto);
     const byPhone = identity.phone
-      ? await this.prisma.customer.findUnique({ where: { phone: identity.phone } })
+      ? await this.prisma.customer.findFirst({
+          where: { phone: identity.phone, deletedAt: null },
+        })
       : null;
     const byEmail = identity.email
-      ? await this.prisma.customer.findUnique({ where: { email: identity.email } })
+      ? await this.prisma.customer.findFirst({
+          where: { email: identity.email, deletedAt: null },
+        })
       : null;
     const match = resolveCustomerMatch(byPhone, byEmail);
+    if (match?.isBlocked) {
+      throw new ForbiddenException({
+        code: 'CUSTOMER_BLOCKED',
+        message: 'This customer is blocked and cannot place orders',
+      });
+    }
     const customer = match
       ? await this.prisma.customer.update({
           where: { id: match.id },
@@ -39,6 +51,23 @@ export class CustomerService {
     });
     this.events.publish(`session:${session.id}`, 'customer.identified', { customerId: customer.id });
     return { customer, session: attached };
+  }
+
+  async assertCustomerCanCheckout(customerId: string) {
+    const customer = await this.prisma.customer.findFirst({
+      where: { id: customerId, deletedAt: null },
+      select: { id: true, isBlocked: true },
+    });
+    if (!customer) {
+      throw new NotFoundException({ code: 'NOT_FOUND', message: 'Customer not found' });
+    }
+    if (customer.isBlocked) {
+      throw new ForbiddenException({
+        code: 'CUSTOMER_BLOCKED',
+        message: 'This customer is blocked and cannot place orders',
+      });
+    }
+    return customer;
   }
 
   private async requireSession(sessionId: string, token?: string) {

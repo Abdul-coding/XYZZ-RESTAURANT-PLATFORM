@@ -1,7 +1,7 @@
-import { ApiPropertyOptional } from '@nestjs/swagger';
+import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
 import { Transform, Type } from 'class-transformer';
 import {
-  IsDateString, IsEnum, IsInt, IsOptional, IsUUID, Max, Min,
+  IsBoolean, IsDateString, IsEnum, IsInt, IsOptional, IsString, IsUUID, Max, MaxLength, Min,
 } from 'class-validator';
 import {
   ComplaintStatus, PaymentIntentStatus,
@@ -46,4 +46,17 @@ export class AdminRatingsQueryDto extends AdminPageQueryDto {
 export class SalesByItemQueryDto extends AdminDateRangeQueryDto {
   @ApiPropertyOptional({ example: 10, minimum: 1, maximum: 100, default: 10 })
   @IsOptional() @Type(() => Number) @IsInt() @Min(1) @Max(100) limit?: number;
+}
+
+export class AdminCustomersQueryDto extends AdminPageQueryDto {
+  @ApiPropertyOptional({ example: 'alex', description: 'Partial match on name, phone, or email.' })
+  @IsOptional() @IsString() @MaxLength(120)
+  @Transform(({ value }) => (typeof value === 'string' ? value.trim() : value))
+  search?: string;
+}
+
+export class BlockCustomerDto {
+  @ApiProperty({ example: true })
+  @IsBoolean()
+  blocked!: boolean;
 }

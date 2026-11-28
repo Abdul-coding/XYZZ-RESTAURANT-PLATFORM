@@ -134,15 +134,21 @@ model User {
 }
 
 model Customer {
-  id             String @id @default(uuid())
-  phone          String? @unique
-  email          String? @unique
-  name           String?
-  sessions       DiningSession[]
-  paymentIntents PaymentIntent[]
-  orders         Order[]
-  createdAt      DateTime @default(now())
-  updatedAt      DateTime @updatedAt
+  id               String @id @default(uuid())
+  phone            String? @unique
+  email            String? @unique
+  name             String?
+  isBlocked        Boolean @default(false)
+  blockedAt        DateTime?
+  blockedByUserId  String?
+  deletedAt        DateTime?
+  deletedByUserId  String?
+  sessions         DiningSession[]
+  paymentIntents   PaymentIntent[]
+  orders           Order[]
+  createdAt        DateTime @default(now())
+  updatedAt        DateTime @updatedAt
+  @@index([deletedAt, createdAt])
   @@map("customers")
 }
 

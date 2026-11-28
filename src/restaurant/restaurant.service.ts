@@ -453,6 +453,19 @@ export class RestaurantService {
         message: 'Identify the customer with phone or email before payment',
       });
     }
+    const customer = await this.prisma.customer.findFirst({
+      where: { id: session.customerId, deletedAt: null },
+      select: { isBlocked: true },
+    });
+    if (!customer) {
+      throw new NotFoundException({ code: 'NOT_FOUND', message: 'Customer not found' });
+    }
+    if (customer.isBlocked) {
+      throw new ForbiddenException({
+        code: 'CUSTOMER_BLOCKED',
+        message: 'This customer is blocked and cannot place orders',
+      });
+    }
     if (session.branchId !== dto.branchId) throw new BadRequestException('Branch/session mismatch');
     this.verifyPayment(dto.paymentReference);
     const cart = await this.calculateCart(dto);

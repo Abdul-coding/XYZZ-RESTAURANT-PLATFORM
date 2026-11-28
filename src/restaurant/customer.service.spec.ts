@@ -1,4 +1,4 @@
-import { ConflictException } from '@nestjs/common';
+import { ConflictException, ForbiddenException } from '@nestjs/common';
 import { CustomerService } from './customer.service';
 
 describe('CustomerService.identify', () => {
@@ -22,9 +22,9 @@ describe('CustomerService.identify', () => {
           .mockResolvedValueOnce({ ...session, customerId: 'cust-1' }),
       },
       customer: {
-        findUnique: jest.fn().mockResolvedValue(null),
+        findFirst: jest.fn().mockResolvedValue(null),
         create: jest.fn().mockResolvedValue({
-          id: 'cust-1', phone: '+919876543210', email: 'alex@xyzz.com', name: null,
+          id: 'cust-1', phone: '+919876543210', email: 'alex@xyzz.com', name: null, isBlocked: false,
         }),
       },
     };
@@ -46,7 +46,9 @@ describe('CustomerService.identify', () => {
   });
 
   it('reuses an existing customer by phone', async () => {
-    const existing = { id: 'cust-1', phone: '+919876543210', email: null, name: null };
+    const existing = {
+      id: 'cust-1', phone: '+919876543210', email: null, name: null, isBlocked: false,
+    };
     const prisma = {
       diningSession: {
         findUnique: jest.fn().mockResolvedValue(session),
@@ -55,7 +57,7 @@ describe('CustomerService.identify', () => {
           .mockResolvedValueOnce({ ...session, customerId: 'cust-1' }),
       },
       customer: {
-        findUnique: jest.fn()
+        findFirst: jest.fn()
           .mockResolvedValueOnce(existing)
           .mockResolvedValueOnce(null),
         update: jest.fn().mockResolvedValue({ ...existing, email: 'alex@xyzz.com' }),
@@ -67,10 +69,36 @@ describe('CustomerService.identify', () => {
       email: 'alex@xyzz.com',
     }, 'DST_token');
 
+    expect(prisma.customer.findFirst).toHaveBeenCalledWith({
+      where: { phone: '+919876543210', deletedAt: null },
+    });
     expect(prisma.customer.update).toHaveBeenCalledWith({
       where: { id: 'cust-1' },
       data: { phone: '+919876543210', email: 'alex@xyzz.com', name: undefined },
     });
+  });
+
+  it('rejects a blocked customer', async () => {
+    const prisma = {
+      diningSession: {
+        findUnique: jest.fn().mockResolvedValue(session),
+        update: jest.fn().mockResolvedValue(session),
+      },
+      customer: {
+        findFirst: jest.fn()
+          .mockResolvedValueOnce({
+            id: 'cust-1', phone: '+919876543210', email: null, isBlocked: true,
+          })
+          .mockResolvedValueOnce(null),
+        create: jest.fn(),
+        update: jest.fn(),
+      },
+    };
+
+    await expect(service(prisma).identify('session-1', {
+      phone: '+919876543210',
+    }, 'DST_token')).rejects.toBeInstanceOf(ForbiddenException);
+    expect(prisma.customer.update).not.toHaveBeenCalled();
   });
 
   it('rejects mismatched phone and email owners', async () => {
@@ -80,9 +108,9 @@ describe('CustomerService.identify', () => {
         update: jest.fn().mockResolvedValue(session),
       },
       customer: {
-        findUnique: jest.fn()
-          .mockResolvedValueOnce({ id: 'a', phone: '+919876543210', email: null })
-          .mockResolvedValueOnce({ id: 'b', phone: null, email: 'alex@xyzz.com' }),
+        findFirst: jest.fn()
+          .mockResolvedValueOnce({ id: 'a', phone: '+919876543210', email: null, isBlocked: false })
+          .mockResolvedValueOnce({ id: 'b', phone: null, email: 'alex@xyzz.com', isBlocked: false }),
       },
     };
 
