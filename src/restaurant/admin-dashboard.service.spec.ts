@@ -290,4 +290,217 @@ describe('AdminDashboardService', () => {
         .rejects.toBeInstanceOf(NotFoundException);
     });
   });
+
+  describe('overview comparison', () => {
+    it('returns last week as previousRange and previousRevenueByHour', async () => {
+      const current = [{ totalAmount: new Decimal(100), refundedAmount: new Decimal(0), createdAt: new Date('2026-10-17T06:00:00.000Z') }];
+      const previous = [{ totalAmount: new Decimal(40), refundedAmount: new Decimal(0), createdAt: new Date('2026-10-10T09:00:00.000Z') }];
+      const prisma = {
+        order: { findMany: jest.fn().mockResolvedValueOnce(current).mockResolvedValueOnce(previous) },
+        complaint: { count: jest.fn().mockResolvedValue(0) },
+        rating: { aggregate: jest.fn().mockResolvedValue({ _avg: { rating: null }, _count: 0 }) },
+        paymentIntent: { groupBy: jest.fn().mockResolvedValue([]) },
+      };
+      const service = new AdminDashboardService(prisma as never, { record: jest.fn() } as never);
+
+      const result = await service.overview(admin, {
+        from: '2026-10-17T00:00:00.000Z',
+        to: '2026-10-17T23:59:59.999Z',
+      });
+
+      expect(result.previousRange.from.toISOString()).toBe('2026-10-10T00:00:00.000Z');
+      expect(result.previousRange.to.toISOString()).toBe('2026-10-10T23:59:59.999Z');
+      expect(result.revenueByHour[6].revenue.toString()).toBe('100');
+      expect(result.previousRevenueByHour[9].revenue.toString()).toBe('40');
+      expect(result.previousRevenueByHour).toHaveLength(24);
+    });
+  });
+
+  describe('payments', () => {
+    it('flattens method, channel and collector from the bill and summarises every match', async () => {
+      const prisma = {
+        payment: {
+          count: jest.fn().mockResolvedValue(1),
+          findMany: jest.fn().mockResolvedValue([{
+            id: 'pay-1',
+            amount: new Decimal(500),
+            status: 'SUCCESS',
+            order: {
+              id: 'order-1',
+              orderNumber: 'ORD-1',
+              paymentIntent: { channel: 'PAY_AT_TABLE', collectionMethod: 'CASH', collectorWaiter: { id: 'w-1' } },
+            },
+          }]),
+          aggregate: jest.fn()
+            .mockResolvedValueOnce({ _sum: { amount: new Decimal(800) } })
+            .mockResolvedValueOnce({ _sum: { refundedAmount: new Decimal(50) } })
+            .mockResolvedValueOnce({ _sum: { amount: new Decimal(500) } }),
+        },
+      };
+      const service = new AdminDashboardService(prisma as never, { record: jest.fn() } as never);
+
+      const result = await service.payments(admin, { branchId: 'branch-1', method: 'CASH' as never });
+
+      expect(result.items[0]).toEqual(expect.objectContaining({
+        id: 'pay-1',
+        method: 'CASH',
+        channel: 'PAY_AT_TABLE',
+        collectorWaiter: { id: 'w-1' },
+        order: { id: 'order-1', orderNumber: 'ORD-1' },
+      }));
+      expect(result.summary.collected.toString()).toBe('800');
+      expect(result.summary.refunded.toString()).toBe('50');
+      expect(result.summary.cash.toString()).toBe('500');
+      expect(result.summary.cardAndOnline.toString()).toBe('300');
+      expect(prisma.payment.findMany).toHaveBeenCalledWith(expect.objectContaining({
+        where: expect.objectContaining({
+          order: {
+            diningSession: { branchId: { in: ['branch-1'] } },
+            paymentIntent: { is: { collectionMethod: 'CASH' } },
+          },
+        }),
+      }));
+    });
+  });
+
+  describe('tips', () => {
+    it('lists tips with total and average for a waiter', async () => {
+      const prisma = {
+        tip: {
+          count: jest.fn().mockResolvedValue(2),
+          aggregate: jest.fn().mockResolvedValue({ _sum: { amount: new Decimal(90) }, _avg: { amount: new Decimal(45) } }),
+          findMany: jest.fn().mockResolvedValue([{ id: 't-1' }, { id: 't-2' }]),
+        },
+      };
+      const service = new AdminDashboardService(prisma as never, { record: jest.fn() } as never);
+
+      const result = await service.tips(admin, { waiterId: 'w-1' });
+
+      expect(result.total).toBe(2);
+      expect(result.summary.totalAmount.toString()).toBe('90');
+      expect(result.summary.averageAmount.toString()).toBe('45');
+      expect(prisma.tip.findMany).toHaveBeenCalledWith(expect.objectContaining({ where: { waiterId: 'w-1' } }));
+    });
+  });
+
+  describe('auditLogs', () => {
+    it('limits a manager to actions by staff of their branch and attaches actors', async () => {
+      const prisma = {
+        staffAssignment: {
+          findMany: jest.fn()
+            .mockResolvedValueOnce([{ branchId: 'branch-1' }])
+            .mockResolvedValueOnce([{ userId: 'manager-1' }, { userId: 'waiter-1' }]),
+        },
+        auditLog: {
+          count: jest.fn().mockResolvedValue(1),
+          findMany: jest.fn().mockResolvedValue([{ id: 'log-1', actorId: 'waiter-1', action: 'BILL_CANCELLED' }]),
+        },
+        user: {
+          findMany: jest.fn().mockResolvedValue([{ id: 'waiter-1', firstName: 'Wes', lastName: null, email: null, role: 'WAITER' }]),
+        },
+      };
+      const service = new AdminDashboardService(prisma as never, { record: jest.fn() } as never);
+
+      const result = await service.auditLogs(manager, { action: 'BILL_CANCELLED' });
+
+      expect(prisma.auditLog.findMany).toHaveBeenCalledWith(expect.objectContaining({
+        where: {
+          AND: [
+            { action: 'BILL_CANCELLED' },
+            { actorId: { in: ['manager-1', 'waiter-1'] } },
+          ],
+        },
+      }));
+      expect(result.items[0].actor).toMatchObject({ id: 'waiter-1', firstName: 'Wes' });
+    });
+
+    it('returns everything to an admin with no filters', async () => {
+      const prisma = {
+        auditLog: { count: jest.fn().mockResolvedValue(0), findMany: jest.fn().mockResolvedValue([]) },
+        user: { findMany: jest.fn() },
+      };
+      const service = new AdminDashboardService(prisma as never, { record: jest.fn() } as never);
+
+      const result = await service.auditLogs(admin, {});
+
+      expect(result).toEqual({ items: [], page: 1, size: 25, total: 0 });
+      expect(prisma.auditLog.findMany).toHaveBeenCalledWith(expect.objectContaining({ where: {} }));
+      expect(prisma.user.findMany).not.toHaveBeenCalled();
+    });
+  });
+
+  describe('customer detail and edit', () => {
+    function customerPrisma(overrides: Record<string, unknown> = {}) {
+      return {
+        customer: {
+          findFirst: jest.fn().mockResolvedValue({ id: 'cust-1', phone: '9876543210', email: null }),
+          update: jest.fn().mockImplementation(({ data }) => ({ id: 'cust-1', ...data })),
+        },
+        complaint: { findMany: jest.fn().mockResolvedValue([]) },
+        rating: { findMany: jest.fn().mockResolvedValue([]) },
+        staffAssignment: { findMany: jest.fn().mockResolvedValue([{ branchId: 'branch-1' }]) },
+        diningSession: { findFirst: jest.fn().mockResolvedValue({ id: 'session-1' }) },
+        ...overrides,
+      };
+    }
+
+    it('returns detail with complaints and ratings, scoped to the manager branch', async () => {
+      const prisma = customerPrisma();
+      const service = new AdminDashboardService(prisma as never, { record: jest.fn() } as never);
+
+      const result = await service.customerDetail(manager, 'cust-1');
+
+      expect(result).toMatchObject({ id: 'cust-1', complaints: [], ratings: [] });
+      expect(prisma.complaint.findMany).toHaveBeenCalledWith(expect.objectContaining({
+        where: {
+          order: { customerId: 'cust-1', deletedAt: null, diningSession: { branchId: { in: ['branch-1'] } } },
+        },
+      }));
+    });
+
+    it('normalises phone and email and audits the change', async () => {
+      const prisma = customerPrisma();
+      prisma.customer.findFirst
+        .mockResolvedValueOnce({ id: 'cust-1' })
+        .mockResolvedValueOnce({ phone: '9876543210', email: null })
+        .mockResolvedValueOnce(null);
+      const audit = { record: jest.fn() };
+      const service = new AdminDashboardService(prisma as never, audit as never);
+
+      await service.updateCustomer(admin, 'cust-1', { phone: ' +91 98765 43210 ', email: ' Alex@Example.COM ' });
+
+      expect(prisma.customer.update).toHaveBeenCalledWith(expect.objectContaining({
+        data: { phone: '+919876543210', email: 'alex@example.com' },
+      }));
+      expect(audit.record).toHaveBeenCalledWith(expect.objectContaining({
+        action: 'CUSTOMER_UPDATED',
+        metadata: { fields: ['phone', 'email'] },
+      }));
+    });
+
+    it('refuses to clear the last contact detail', async () => {
+      const prisma = customerPrisma();
+      prisma.customer.findFirst
+        .mockResolvedValueOnce({ id: 'cust-1' })
+        .mockResolvedValueOnce({ phone: '9876543210', email: null });
+      const service = new AdminDashboardService(prisma as never, { record: jest.fn() } as never);
+
+      await expect(service.updateCustomer(admin, 'cust-1', { phone: null }))
+        .rejects.toMatchObject({ response: { code: 'CUSTOMER_CONTACT_REQUIRED' } });
+      expect(prisma.customer.update).not.toHaveBeenCalled();
+    });
+
+    it('refuses a phone or email used by another customer', async () => {
+      const prisma = customerPrisma();
+      prisma.customer.findFirst
+        .mockResolvedValueOnce({ id: 'cust-1' })
+        .mockResolvedValueOnce({ phone: '9876543210', email: null })
+        .mockResolvedValueOnce({ id: 'cust-2' });
+      const service = new AdminDashboardService(prisma as never, { record: jest.fn() } as never);
+
+      await expect(service.updateCustomer(admin, 'cust-1', { email: 'taken@example.com' }))
+        .rejects.toMatchObject({ response: { code: 'CUSTOMER_IDENTITY_CONFLICT' } });
+    });
+  });
 });
+

@@ -10,6 +10,8 @@ import { CheckoutService } from './checkout.service';
 import { SessionExpiryService } from './session-expiry.service';
 import { AdminDashboardController } from './admin-dashboard.controller';
 import { AdminDashboardService } from './admin-dashboard.service';
+import { AdminRecordsService } from './admin-records.service';
+import { AdminSetupService } from './admin-setup.service';
 
 @Module({
   controllers: [RestaurantController, AdminDashboardController],
@@ -19,6 +21,8 @@ import { AdminDashboardService } from './admin-dashboard.service';
     CheckoutService,
     SessionExpiryService,
     AdminDashboardService,
+    AdminRecordsService,
+    AdminSetupService,
     AuditLogService,
     WaiterAssignmentService,
     InMemoryEventPublisher,

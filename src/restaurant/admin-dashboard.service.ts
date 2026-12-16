@@ -1,16 +1,25 @@
-import { ForbiddenException, Injectable, NotFoundException } from '@nestjs/common';
 import {
-  ComplaintStatus, OrderStatus, PaymentIntentStatus, PaymentStatus, Prisma, UserRole,
+  BadRequestException, ConflictException, ForbiddenException, Injectable, NotFoundException,
+} from '@nestjs/common';
+import {
+  CollectionMethod, ComplaintStatus, OrderStatus, PaymentIntentStatus, PaymentStatus, Prisma, UserRole,
 } from '../generated/prisma/client';
 import { Decimal } from '@prisma/client-runtime-utils';
 import { PrismaService } from '../database/prisma.service';
 import { AuditLogService } from './audit-log.service';
 import {
-  AdminBillsQueryDto, AdminComplaintsQueryDto, AdminCustomersQueryDto,
-  AdminDateRangeQueryDto, AdminPageQueryDto, AdminRatingsQueryDto, SalesByItemQueryDto,
+  AdminAuditLogsQueryDto, AdminBillsQueryDto, AdminComplaintsQueryDto, AdminCustomersQueryDto,
+  AdminDateRangeQueryDto, AdminPageQueryDto, AdminPaymentsQueryDto, AdminRatingsQueryDto,
+  AdminTipsQueryDto, SalesByItemQueryDto, UpdateCustomerDto,
 } from './admin-dashboard.dto';
+import {
+  actorSelect, branchSelect, notFound, resolveBranchScope, StaffActor, withAuditActors,
+} from './admin-scope';
+import { normalizePhone } from './customer-identity';
 
-type StaffActor = { sub: string; role: UserRole };
+const DETAIL_LIMIT = 50;
+
+const WEEK_MS = 7 * 24 * 60 * 60 * 1000;
 
 const zero = () => new Decimal(0);
 
@@ -38,14 +47,18 @@ export class AdminDashboardService {
       ...(branchIds ? { order: { diningSession: { branchId: { in: branchIds } } } } : {}),
     };
 
-    const [orders, openComplaints, ratingAggregate, channels] = await Promise.all([
+    // "Last week" comparison: the same window shifted back seven days.
+    const previousRange = {
+      from: new Date(from.getTime() - WEEK_MS),
+      to: new Date(to.getTime() - WEEK_MS),
+    };
+    const revenueSelect = { totalAmount: true, refundedAmount: true, createdAt: true } as const;
+
+    const [orders, previousOrders, openComplaints, ratingAggregate, channels] = await Promise.all([
+      this.prisma.order.findMany({ where: orderWhere, select: revenueSelect }),
       this.prisma.order.findMany({
-        where: orderWhere,
-        select: {
-          totalAmount: true,
-          refundedAmount: true,
-          createdAt: true,
-        },
+        where: { ...orderWhere, createdAt: { gte: previousRange.from, lte: previousRange.to } },
+        select: revenueSelect,
       }),
       this.prisma.complaint.count({ where: complaintWhere }),
       this.prisma.rating.aggregate({ where: ratingWhere, _avg: { rating: true }, _count: true }),
@@ -63,14 +76,10 @@ export class AdminDashboardService {
     const grossRevenue = orders.reduce((total, order) => total.add(order.totalAmount), zero());
     const refunded = orders.reduce((total, order) => total.add(order.refundedAmount), zero());
     const netRevenue = grossRevenue.sub(refunded);
-    const hourly = new Map<number, Decimal>();
-    for (const order of orders) {
-      const hour = order.createdAt.getUTCHours();
-      hourly.set(hour, (hourly.get(hour) ?? zero()).add(order.totalAmount.sub(order.refundedAmount)));
-    }
 
     return {
       range: { from, to },
+      previousRange,
       revenue: {
         gross: grossRevenue.toDecimalPlaces(2),
         refunded: refunded.toDecimalPlaces(2),
@@ -85,10 +94,8 @@ export class AdminDashboardService {
         ? Number(ratingAggregate._avg.rating.toFixed(2))
         : null,
       ratings: ratingAggregate._count,
-      revenueByHour: Array.from({ length: 24 }, (_, hour) => ({
-        hour,
-        revenue: (hourly.get(hour) ?? zero()).toDecimalPlaces(2),
-      })),
+      revenueByHour: this.revenueByHour(orders),
+      previousRevenueByHour: this.revenueByHour(previousOrders),
       paymentChannels: channels.map((channel) => ({
         channel: channel.channel,
         count: channel._count._all,
@@ -273,6 +280,149 @@ export class AdminDashboardService {
     };
   }
 
+  async payments(actor: StaffActor, query: AdminPaymentsQueryDto) {
+    const branchIds = await this.branchScope(actor, query.branchId);
+    const { page, size } = this.page(query);
+    const where: Prisma.PaymentWhereInput = {
+      ...(query.status ? { status: query.status } : {}),
+      ...(query.provider ? { provider: { equals: query.provider, mode: 'insensitive' } } : {}),
+      ...(this.createdBetween(query) ?? {}),
+      order: {
+        ...(branchIds ? { diningSession: { branchId: { in: branchIds } } } : {}),
+        ...(query.method ? { paymentIntent: { is: { collectionMethod: query.method } } } : {}),
+      },
+    };
+    const captured: Prisma.PaymentWhereInput = {
+      AND: [where, { status: { in: [PaymentStatus.SUCCESS, PaymentStatus.REFUNDED] } }],
+    };
+    const [total, items, collected, refunded, cash] = await Promise.all([
+      this.prisma.payment.count({ where }),
+      this.prisma.payment.findMany({
+        where,
+        orderBy: { createdAt: 'desc' },
+        skip: (page - 1) * size,
+        take: size,
+        select: {
+          id: true,
+          provider: true,
+          providerReference: true,
+          amount: true,
+          status: true,
+          refundedAmount: true,
+          refundPercent: true,
+          paidAt: true,
+          createdAt: true,
+          order: {
+            select: {
+              id: true,
+              orderNumber: true,
+              paymentIntent: {
+                select: { channel: true, collectionMethod: true, collectorWaiter: { select: actorSelect } },
+              },
+            },
+          },
+        },
+      }),
+      this.prisma.payment.aggregate({ where: captured, _sum: { amount: true } }),
+      this.prisma.payment.aggregate({ where, _sum: { refundedAmount: true } }),
+      this.prisma.payment.aggregate({
+        where: { AND: [captured, { order: { paymentIntent: { is: { collectionMethod: CollectionMethod.CASH } } } }] },
+        _sum: { amount: true },
+      }),
+    ]);
+    const collectedAmount = collected._sum.amount ?? zero();
+    const cashAmount = cash._sum.amount ?? zero();
+    return {
+      items: items.map(({ order, ...payment }) => ({
+        ...payment,
+        method: order.paymentIntent?.collectionMethod ?? null,
+        channel: order.paymentIntent?.channel ?? null,
+        collectorWaiter: order.paymentIntent?.collectorWaiter ?? null,
+        order: { id: order.id, orderNumber: order.orderNumber },
+      })),
+      page,
+      size,
+      total,
+      summary: {
+        collected: collectedAmount.toDecimalPlaces(2),
+        refunded: (refunded._sum.refundedAmount ?? zero()).toDecimalPlaces(2),
+        cash: cashAmount.toDecimalPlaces(2),
+        cardAndOnline: collectedAmount.sub(cashAmount).toDecimalPlaces(2),
+      },
+    };
+  }
+
+  async tips(actor: StaffActor, query: AdminTipsQueryDto) {
+    const branchIds = await this.branchScope(actor, query.branchId);
+    const { page, size } = this.page(query);
+    const where: Prisma.TipWhereInput = {
+      ...(query.waiterId ? { waiterId: query.waiterId } : {}),
+      ...(this.createdBetween(query) ?? {}),
+      ...(branchIds ? { order: { diningSession: { branchId: { in: branchIds } } } } : {}),
+    };
+    const [total, aggregate, items] = await Promise.all([
+      this.prisma.tip.count({ where }),
+      this.prisma.tip.aggregate({ where, _sum: { amount: true }, _avg: { amount: true } }),
+      this.prisma.tip.findMany({
+        where,
+        orderBy: { createdAt: 'desc' },
+        skip: (page - 1) * size,
+        take: size,
+        select: {
+          id: true,
+          amount: true,
+          createdAt: true,
+          waiter: { select: actorSelect },
+          order: { select: { id: true, orderNumber: true } },
+        },
+      }),
+    ]);
+    return {
+      items,
+      page,
+      size,
+      total,
+      summary: {
+        totalAmount: (aggregate._sum.amount ?? zero()).toDecimalPlaces(2),
+        averageAmount: (aggregate._avg.amount ?? zero()).toDecimalPlaces(2),
+      },
+    };
+  }
+
+  /**
+   * AuditLog has no branch column. Branch scope (a manager's branches, or an admin's
+   * branch filter) keeps logs whose actor is assigned to one of those branches.
+   */
+  async auditLogs(actor: StaffActor, query: AdminAuditLogsQueryDto) {
+    const branchIds = await this.branchScope(actor, query.branchId);
+    const { page, size } = this.page(query);
+    const filters: Prisma.AuditLogWhereInput[] = [];
+    if (query.actorId) filters.push({ actorId: query.actorId });
+    if (query.action) filters.push({ action: query.action });
+    if (query.resourceType) filters.push({ resourceType: query.resourceType });
+    const created = this.createdBetween(query);
+    if (created) filters.push(created);
+    if (branchIds) {
+      if (!branchIds.length) return { items: [], page, size, total: 0 };
+      const staff = await this.prisma.staffAssignment.findMany({
+        where: { branchId: { in: branchIds } },
+        select: { userId: true },
+      });
+      filters.push({ actorId: { in: staff.map((assignment) => assignment.userId) } });
+    }
+    const where: Prisma.AuditLogWhereInput = filters.length ? { AND: filters } : {};
+    const [total, logs] = await Promise.all([
+      this.prisma.auditLog.count({ where }),
+      this.prisma.auditLog.findMany({
+        where,
+        orderBy: { createdAt: 'desc' },
+        skip: (page - 1) * size,
+        take: size,
+      }),
+    ]);
+    return { items: await withAuditActors(this.prisma, logs), page, size, total };
+  }
+
   async listCustomers(actor: StaffActor, query: AdminCustomersQueryDto) {
     const { page, size } = this.page(query);
     const branchIds = await this.branchScope(actor, query.branchId);
@@ -351,6 +501,142 @@ export class AdminDashboardService {
       size,
       total,
     };
+  }
+
+  async customerDetail(actor: StaffActor, customerId: string) {
+    await this.requireManagedCustomer(actor, customerId);
+    // Managers see this customer's history at their own branches only, like the list counts.
+    const branchIds = actor.role === UserRole.ADMIN ? undefined : await this.branchScope(actor);
+    const inBranches = branchIds ? { diningSession: { branchId: { in: branchIds } } } : {};
+    const customer = await this.prisma.customer.findFirst({
+      where: { id: customerId, deletedAt: null },
+      select: {
+        id: true,
+        name: true,
+        phone: true,
+        email: true,
+        isBlocked: true,
+        blockedAt: true,
+        createdAt: true,
+        sessions: {
+          where: branchIds ? { branchId: { in: branchIds } } : undefined,
+          orderBy: { startedAt: 'desc' },
+          take: DETAIL_LIMIT,
+          select: {
+            id: true,
+            startedAt: true,
+            endedAt: true,
+            status: true,
+            totalSpend: true,
+            branch: { select: branchSelect },
+            table: { select: { tableNumber: true } },
+          },
+        },
+        orders: {
+          where: { deletedAt: null, ...inBranches },
+          orderBy: { createdAt: 'desc' },
+          take: DETAIL_LIMIT,
+          select: {
+            id: true,
+            orderNumber: true,
+            status: true,
+            totalAmount: true,
+            createdAt: true,
+            diningSession: { select: { table: { select: { tableNumber: true } } } },
+          },
+        },
+      },
+    });
+    if (!customer) notFound('Customer not found');
+    const orderScope: Prisma.OrderWhereInput = { customerId, deletedAt: null, ...inBranches };
+    const [complaints, ratings] = await Promise.all([
+      this.prisma.complaint.findMany({
+        where: { order: orderScope },
+        orderBy: { createdAt: 'desc' },
+        take: DETAIL_LIMIT,
+        select: {
+          id: true,
+          category: true,
+          description: true,
+          status: true,
+          createdAt: true,
+          order: { select: { orderNumber: true } },
+        },
+      }),
+      this.prisma.rating.findMany({
+        where: { order: orderScope },
+        orderBy: { createdAt: 'desc' },
+        take: DETAIL_LIMIT,
+        select: {
+          id: true,
+          rating: true,
+          feedback: true,
+          createdAt: true,
+          order: { select: { orderNumber: true } },
+        },
+      }),
+    ]);
+    return { ...customer, complaints, ratings };
+  }
+
+  async updateCustomer(actor: StaffActor, customerId: string, dto: UpdateCustomerDto) {
+    await this.requireManagedCustomer(actor, customerId);
+    const current = await this.prisma.customer.findFirst({
+      where: { id: customerId, deletedAt: null },
+      select: { phone: true, email: true },
+    });
+    if (!current) notFound('Customer not found');
+
+    const data: Prisma.CustomerUpdateInput = {};
+    if (dto.name !== undefined) data.name = dto.name || null;
+    if (dto.phone !== undefined) data.phone = dto.phone === null ? null : normalizePhone(dto.phone) ?? null;
+    if (dto.email !== undefined) data.email = dto.email === null ? null : dto.email.trim().toLowerCase() || null;
+
+    const phone = data.phone !== undefined ? data.phone as string | null : current.phone;
+    const email = data.email !== undefined ? data.email as string | null : current.email;
+    if (!phone && !email) {
+      throw new BadRequestException({
+        code: 'CUSTOMER_CONTACT_REQUIRED',
+        message: 'A customer needs a phone number or an email',
+      });
+    }
+    const clashes: Prisma.CustomerWhereInput[] = [];
+    if (data.phone) clashes.push({ phone: data.phone as string });
+    if (data.email) clashes.push({ email: data.email as string });
+    if (clashes.length) {
+      const taken = await this.prisma.customer.findFirst({
+        where: { id: { not: customerId }, OR: clashes },
+        select: { id: true },
+      });
+      if (taken) {
+        throw new ConflictException({
+          code: 'CUSTOMER_IDENTITY_CONFLICT',
+          message: 'Another customer already uses this phone or email',
+        });
+      }
+    }
+
+    const updated = await this.prisma.customer.update({
+      where: { id: customerId },
+      data,
+      select: {
+        id: true,
+        name: true,
+        phone: true,
+        email: true,
+        isBlocked: true,
+        blockedAt: true,
+        createdAt: true,
+      },
+    });
+    await this.audit.record({
+      actorId: actor.sub,
+      action: 'CUSTOMER_UPDATED',
+      resourceType: 'Customer',
+      resourceId: customerId,
+      metadata: { fields: Object.keys(data) },
+    });
+    return updated;
   }
 
   async setCustomerBlocked(actor: StaffActor, customerId: string, blocked: boolean) {
@@ -462,19 +748,29 @@ export class AdminDashboardService {
     return { from, to: query.to ? new Date(query.to) : now };
   }
 
-  private async branchScope(actor: StaffActor, requested?: string) {
-    if (actor.role === UserRole.ADMIN) return requested ? [requested] : undefined;
-    const assignments = await this.prisma.staffAssignment.findMany({
-      where: { userId: actor.sub },
-      select: { branchId: true },
-    });
-    const allowed = assignments.map((assignment) => assignment.branchId);
-    if (requested && !allowed.includes(requested)) {
-      throw new ForbiddenException({
-        code: 'FORBIDDEN',
-        message: 'You can only view data from your assigned branches',
-      });
+  private createdBetween(query: AdminDateRangeQueryDto) {
+    if (!query.from && !query.to) return undefined;
+    return {
+      createdAt: {
+        gte: query.from ? new Date(query.from) : undefined,
+        lte: query.to ? new Date(query.to) : undefined,
+      },
+    };
+  }
+
+  private revenueByHour(orders: { totalAmount: Decimal; refundedAmount: Decimal; createdAt: Date }[]) {
+    const hourly = new Map<number, Decimal>();
+    for (const order of orders) {
+      const hour = order.createdAt.getUTCHours();
+      hourly.set(hour, (hourly.get(hour) ?? zero()).add(order.totalAmount.sub(order.refundedAmount)));
     }
-    return requested ? [requested] : allowed;
+    return Array.from({ length: 24 }, (_, hour) => ({
+      hour,
+      revenue: (hourly.get(hour) ?? zero()).toDecimalPlaces(2),
+    }));
+  }
+
+  private branchScope(actor: StaffActor, requested?: string) {
+    return resolveBranchScope(this.prisma, actor, requested);
   }
 }
