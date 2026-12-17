@@ -401,12 +401,12 @@ describe('AdminDashboardService', () => {
       };
       const service = new AdminDashboardService(prisma as never, { record: jest.fn() } as never);
 
-      const result = await service.auditLogs(manager, { action: 'BILL_CANCELLED' });
+      const result = await service.auditLogs(manager, { action: 'bill_cancelled' });
 
       expect(prisma.auditLog.findMany).toHaveBeenCalledWith(expect.objectContaining({
         where: {
           AND: [
-            { action: 'BILL_CANCELLED' },
+            { action: { equals: 'bill_cancelled', mode: 'insensitive' } },
             { actorId: { in: ['manager-1', 'waiter-1'] } },
           ],
         },

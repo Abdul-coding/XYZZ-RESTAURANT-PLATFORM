@@ -398,8 +398,9 @@ export class AdminDashboardService {
     const { page, size } = this.page(query);
     const filters: Prisma.AuditLogWhereInput[] = [];
     if (query.actorId) filters.push({ actorId: query.actorId });
-    if (query.action) filters.push({ action: query.action });
-    if (query.resourceType) filters.push({ resourceType: query.resourceType });
+    // The audit page filters are free-text boxes, so match exact values regardless of case.
+    if (query.action) filters.push({ action: { equals: query.action, mode: 'insensitive' } });
+    if (query.resourceType) filters.push({ resourceType: { equals: query.resourceType, mode: 'insensitive' } });
     const created = this.createdBetween(query);
     if (created) filters.push(created);
     if (branchIds) {
