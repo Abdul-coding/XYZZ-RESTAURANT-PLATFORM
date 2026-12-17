@@ -3,6 +3,7 @@ import { ConfigService } from '@nestjs/config';
 import { JwtService } from '@nestjs/jwt';
 import { compare } from 'bcrypt';
 import { PrismaService } from '../database/prisma.service';
+import { ACCESS_TOKEN_EXPIRES_IN } from './auth.constants';
 import { LoginDto } from './auth.dto';
 
 @Injectable()
@@ -21,7 +22,7 @@ export class AuthService {
     await this.prisma.user.update({ where: { id: user.id }, data: { lastLoginAt: new Date() } });
     const payload = { sub: user.id, role: user.role };
     return {
-      accessToken: await this.jwt.signAsync(payload, { expiresIn: '15m' }),
+      accessToken: await this.jwt.signAsync(payload, { expiresIn: ACCESS_TOKEN_EXPIRES_IN }),
       refreshToken: await this.jwt.signAsync(payload, {
         secret: this.config.getOrThrow('JWT_REFRESH_SECRET'),
         expiresIn: '7d',
