@@ -1,7 +1,7 @@
 import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
 import { Transform, Type } from 'class-transformer';
 import {
-  IsBoolean, IsDateString, IsEmail, IsEnum, IsInt, IsNumber, IsOptional, IsString, IsUUID, Max,
+  IsBoolean, IsDateString, IsEmail, IsEnum, IsIn, IsInt, IsNotEmpty, IsNumber, IsOptional, IsString, IsUUID, Max,
   MaxLength, Min, MinLength, ValidateIf,
 } from 'class-validator';
 import {
@@ -47,6 +47,32 @@ export class AdminRatingsQueryDto extends AdminPageQueryDto {
 }
 
 export class SalesByItemQueryDto extends AdminDateRangeQueryDto {
+  @ApiPropertyOptional({ example: 10, minimum: 1, maximum: 100, default: 10 })
+  @IsOptional() @Type(() => Number) @IsInt() @Min(1) @Max(100) limit?: number;
+}
+
+export const REPORT_GROUPINGS = ['day', 'week', 'month'] as const;
+export type ReportGrouping = (typeof REPORT_GROUPINGS)[number];
+
+export class ReportRangeQueryDto extends AdminDateRangeQueryDto {
+  @ApiPropertyOptional({
+    example: 330,
+    minimum: -720,
+    maximum: 840,
+    default: 0,
+    description: 'Minutes east of UTC used to cut days, weeks, and months (330 for India). Defaults to UTC.',
+  })
+  @IsOptional() @Type(() => Number) @IsInt() @Min(-720) @Max(840) tzOffset?: number;
+}
+
+export class SalesSummaryQueryDto extends ReportRangeQueryDto {
+  @ApiPropertyOptional({ enum: REPORT_GROUPINGS, default: 'day' })
+  @IsOptional() @IsIn(REPORT_GROUPINGS) groupBy?: ReportGrouping;
+}
+
+export class FeedbackReportQueryDto extends SalesSummaryQueryDto {}
+
+export class ReportLimitQueryDto extends ReportRangeQueryDto {
   @ApiPropertyOptional({ example: 10, minimum: 1, maximum: 100, default: 10 })
   @IsOptional() @Type(() => Number) @IsInt() @Min(1) @Max(100) limit?: number;
 }
@@ -100,13 +126,11 @@ export class UpdateCustomerDto {
   @ApiPropertyOptional({ example: 'Alex Kumar' })
   @IsOptional() @IsString() @MaxLength(120) @Transform(trim) name?: string;
 
-  @ApiPropertyOptional({ example: '+919876543210', nullable: true, description: 'Send null to clear.' })
-  @ValidateIf((_, value) => value !== null && value !== undefined)
-  @IsString() @MaxLength(32) phone?: string | null;
+  @ApiPropertyOptional({ example: '+919876543210', description: 'Cannot be cleared: a customer needs both phone and email.' })
+  @IsOptional() @IsString() @IsNotEmpty() @MaxLength(32) phone?: string;
 
-  @ApiPropertyOptional({ example: 'alex@example.com', nullable: true, description: 'Send null to clear.' })
-  @ValidateIf((_, value) => value !== null && value !== undefined)
-  @IsEmail() @MaxLength(160) email?: string | null;
+  @ApiPropertyOptional({ example: 'alex@example.com', description: 'Cannot be cleared: a customer needs both phone and email.' })
+  @IsOptional() @IsEmail() @MaxLength(160) email?: string;
 }
 
 export class ReassignBillDto {

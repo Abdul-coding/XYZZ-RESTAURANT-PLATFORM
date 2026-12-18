@@ -1,3 +1,4 @@
+import { Decimal } from '@prisma/client-runtime-utils';
 import { ForbiddenException, NotFoundException } from '@nestjs/common';
 import { ComplaintStatus, UserRole } from '../generated/prisma/client';
 import { AdminRecordsService } from './admin-records.service';
@@ -29,6 +30,10 @@ describe('AdminRecordsService', () => {
       id: 'order-1',
       diningSession: { id: 's-1', branchId: 'branch-1', table: null, branch: { id: 'branch-1' } },
       paymentIntent: { id: 'pi-1' },
+      payments: [
+        { id: 'pay-1', status: 'REFUNDED', amount: new Decimal(500), refundedAmount: new Decimal(350) },
+        { id: 'pay-2', status: 'FAILED', amount: new Decimal(500), refundedAmount: new Decimal(0) },
+      ],
       ratings: [{ id: 'rating-1', rating: 5 }],
     };
 
@@ -44,6 +49,7 @@ describe('AdminRecordsService', () => {
 
       expect(result.rating).toEqual({ id: 'rating-1', rating: 5 });
       expect(result).not.toHaveProperty('ratings');
+      expect(result.refundableAmount.toString()).toBe('150');
       expect(prisma.auditLog.findMany).toHaveBeenCalledWith(expect.objectContaining({
         where: {
           OR: [

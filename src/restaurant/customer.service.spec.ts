@@ -97,6 +97,7 @@ describe('CustomerService.identify', () => {
 
     await expect(service(prisma).identify('session-1', {
       phone: '+919876543210',
+      email: 'alex@xyzz.com',
     }, 'DST_token')).rejects.toBeInstanceOf(ForbiddenException);
     expect(prisma.customer.update).not.toHaveBeenCalled();
   });

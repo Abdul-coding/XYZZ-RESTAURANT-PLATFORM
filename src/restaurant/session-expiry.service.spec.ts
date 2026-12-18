@@ -104,6 +104,18 @@ describe('SessionExpiryService', () => {
     });
   });
 
+  it('waits a 15-minute quiet grace period before settling a served visit', async () => {
+    const findMany = jest.fn().mockResolvedValue([]);
+    const { expiry } = service({ diningSession: { findMany } });
+
+    await expiry.settleFinishedSessions(now);
+
+    const cutoff = new Date(now.getTime() - 15 * 60 * 1000);
+    const where = findMany.mock.calls[0][0].where;
+    expect(where.lastActiveAt).toEqual({ lte: cutoff });
+    expect(where.AND).toContainEqual({ orders: { none: { completedAt: { gt: cutoff } } } });
+  });
+
   it('keeps the table occupied while an order is still open', async () => {
     const tx = {
       diningSession: { findUnique: jest.fn().mockResolvedValue(stale), update: jest.fn() },

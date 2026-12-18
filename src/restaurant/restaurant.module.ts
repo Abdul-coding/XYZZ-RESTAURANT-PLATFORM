@@ -11,10 +11,13 @@ import { SessionExpiryService } from './session-expiry.service';
 import { AdminDashboardController } from './admin-dashboard.controller';
 import { AdminDashboardService } from './admin-dashboard.service';
 import { AdminRecordsService } from './admin-records.service';
+import { AdminReportsService } from './admin-reports.service';
 import { AdminSetupService } from './admin-setup.service';
+import { RefundController } from './refund.controller';
+import { RefundService } from './refund.service';
 
 @Module({
-  controllers: [RestaurantController, AdminDashboardController],
+  controllers: [RestaurantController, AdminDashboardController, RefundController],
   providers: [
     RestaurantService,
     CustomerService,
@@ -22,7 +25,9 @@ import { AdminSetupService } from './admin-setup.service';
     SessionExpiryService,
     AdminDashboardService,
     AdminRecordsService,
+    AdminReportsService,
     AdminSetupService,
+    RefundService,
     AuditLogService,
     WaiterAssignmentService,
     InMemoryEventPublisher,

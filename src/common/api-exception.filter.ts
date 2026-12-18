@@ -1,12 +1,18 @@
 import {
-  ArgumentsHost, Catch, ExceptionFilter, HttpException, HttpStatus,
+  ArgumentsHost, Catch, ExceptionFilter, HttpException, HttpStatus, Logger,
 } from '@nestjs/common';
 import { Response } from 'express';
 
 @Catch()
 export class ApiExceptionFilter implements ExceptionFilter {
+  private readonly logger = new Logger(ApiExceptionFilter.name);
+
   catch(exception: unknown, host: ArgumentsHost) {
     const response = host.switchToHttp().getResponse<Response>();
+    if (!(exception instanceof HttpException)) {
+      // Unexpected errors become a generic 500 for the client; keep the real cause in the server log.
+      this.logger.error(exception instanceof Error ? exception.stack ?? exception.message : String(exception));
+    }
     const status = exception instanceof HttpException
       ? exception.getStatus()
       : HttpStatus.INTERNAL_SERVER_ERROR;

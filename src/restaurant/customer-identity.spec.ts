@@ -2,8 +2,10 @@ import { ConflictException } from '@nestjs/common';
 import { normalizeIdentity, resolveCustomerMatch } from './customer-identity';
 
 describe('customer identity', () => {
-  it('requires phone or email', () => {
-    expect(() => normalizeIdentity({})).toThrow('Phone or email is required');
+  it('requires both phone and email', () => {
+    expect(() => normalizeIdentity({})).toThrow('Phone and email are both required');
+    expect(() => normalizeIdentity({ phone: '+919876543210' })).toThrow('Phone and email are both required');
+    expect(() => normalizeIdentity({ email: 'alex@xyzz.com' })).toThrow('Phone and email are both required');
   });
 
   it('normalizes email and phone', () => {

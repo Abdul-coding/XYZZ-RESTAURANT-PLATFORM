@@ -7,8 +7,8 @@ export type IdentityInput = {
 };
 
 export type NormalizedIdentity = {
-  phone?: string;
-  email?: string;
+  phone: string;
+  email: string;
   name?: string;
 };
 
@@ -23,8 +23,11 @@ export function normalizeIdentity(input: IdentityInput): NormalizedIdentity {
   const email = input.email?.trim().toLowerCase() || undefined;
   const phone = normalizePhone(input.phone);
   const name = input.name?.trim() || undefined;
-  if (!email && !phone) {
-    throw new BadRequestException('Phone or email is required');
+  if (!email || !phone) {
+    throw new BadRequestException({
+      code: 'CUSTOMER_CONTACT_REQUIRED',
+      message: 'Phone and email are both required',
+    });
   }
   return { email, phone, name };
 }
