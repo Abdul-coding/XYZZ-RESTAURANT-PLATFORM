@@ -29,6 +29,7 @@ enum DiningSessionStatus {
 enum OrderStatus {
   ORDER_PLACED
   PREPARING
+  READY
   COMPLETED
   CANCELLED
 }
@@ -126,6 +127,7 @@ model User {
   orders       Order[]
   collectedBills PaymentIntent[] @relation("BillCollector")
   refunds      Payment[] @relation("PaymentRefundActor")
+  refundsIssued Refund[] @relation("RefundActor")
   tips         Tip[]
   createdAt    DateTime @default(now())
   updatedAt    DateTime @updatedAt
@@ -359,6 +361,7 @@ model Order {
   paymentIntent      PaymentIntent?
   items              OrderItem[]
   payments           Payment[]
+  refunds            Refund[]
   ratings            Rating[]
   complaints         Complaint[]
   tips               Tip[]
@@ -423,10 +426,34 @@ model Payment {
   refundedAt        DateTime?
   order             Order @relation(fields: [orderId], references: [id])
   refundedBy        User? @relation("PaymentRefundActor", fields: [refundedByUserId], references: [id])
+  refunds           Refund[]
   createdAt         DateTime @default(now())
   updatedAt         DateTime @updatedAt
   @@index([orderId, status])
   @@map("payments")
+}
+
+/// One row per refund action (spec §6.8). Payment and Order keep the running totals.
+model Refund {
+  id               String @id @default(uuid())
+  orderId          String
+  paymentId        String
+  refundedByUserId String?
+  amount           Decimal @db.Decimal(10, 2)
+  /// Share of the paid amount this refund returned, 0–100.
+  percent          Decimal @db.Decimal(5, 2)
+  /// FULL when this refund brought the payment to fully refunded.
+  kind             RefundStatus
+  reason           String
+  note             String?
+  order            Order @relation(fields: [orderId], references: [id])
+  payment          Payment @relation(fields: [paymentId], references: [id])
+  refundedBy       User? @relation("RefundActor", fields: [refundedByUserId], references: [id])
+  createdAt        DateTime @default(now())
+  @@index([orderId])
+  @@index([paymentId])
+  @@index([createdAt])
+  @@map("refunds")
 }
 
 model Rating {

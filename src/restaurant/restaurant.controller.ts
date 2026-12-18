@@ -1,5 +1,5 @@
 import {
-  Body, Controller, Get, Header, Headers, Inject, Param, Patch, Post, Query, Req, Sse,
+  Body, Controller, Delete, Get, Header, Headers, Inject, Param, Patch, Post, Query, Req, Sse,
   StreamableFile,
 } from '@nestjs/common';
 import {
@@ -205,6 +205,17 @@ export class RestaurantController {
     @Req() req: StaffRequest,
   ) {
     return this.service.setMenuItemAvailability(req.user!, id, dto.isAvailable);
+  }
+
+  @ApiBearerAuth('jwt')
+  @ApiOperation({ summary: 'Delete a menu item', description: 'Admin or branch manager removes the item from the menu. It is soft deleted, so past orders and bills that reference it are kept.' })
+  @ApiParam({ name: 'id', format: 'uuid' })
+  @ApiOkResponse({ type: ApiSuccessResponseDto })
+  @ApiUnauthorizedResponse({ type: ApiErrorResponseDto })
+  @ApiForbiddenResponse({ type: ApiErrorResponseDto })
+  @Roles(UserRole.ADMIN, UserRole.MANAGER) @Delete('admin/menu-items/:id')
+  deleteMenuItem(@Param('id') id: string, @Req() req: StaffRequest) {
+    return this.service.deleteMenuItem(req.user!, id);
   }
 
   @ApiOperation({ summary: 'Calculate cart totals', description: 'Calculates subtotal, tax snapshot, and grand total without persisting a cart.' })
@@ -522,7 +533,7 @@ export class RestaurantController {
     @Param('sessionId') id: string,
     @Headers('x-session-token') value?: string,
   ) {
-    await this.service.requireSession(id, token(value));
+    await this.service.requireReadableSession(id, token(value));
     return this.events.stream(`session:${id}`);
   }
 

@@ -104,12 +104,22 @@ describe('AdminDashboardService', () => {
               isBlocked: false,
               createdAt: new Date('2026-11-28T10:00:00.000Z'),
               sessions: [
-                { startedAt: new Date('2026-11-28T09:00:00.000Z') },
-                { startedAt: new Date('2026-11-27T09:00:00.000Z') },
+                { id: 'session-1', startedAt: new Date('2026-11-28T09:00:00.000Z') },
+                { id: 'session-2', startedAt: new Date('2026-11-27T09:00:00.000Z') },
               ],
               orders: [
-                { status: 'COMPLETED', totalAmount: new Decimal(500), _count: { complaints: 1 } },
-                { status: 'CANCELLED', totalAmount: new Decimal(100), _count: { complaints: 0 } },
+                {
+                  status: 'COMPLETED',
+                  totalAmount: new Decimal(500),
+                  _count: { complaints: 1 },
+                  diningSession: { id: 'session-1', startedAt: new Date('2026-11-28T09:00:00.000Z') },
+                },
+                {
+                  status: 'CANCELLED',
+                  totalAmount: new Decimal(100),
+                  _count: { complaints: 0 },
+                  diningSession: { id: 'session-2', startedAt: new Date('2026-11-27T09:00:00.000Z') },
+                },
               ],
             },
           ]),
@@ -165,6 +175,38 @@ describe('AdminDashboardService', () => {
       }));
     });
 
+    it('counts a guest who only ordered at a table someone else identified at', async () => {
+      const shared = { id: 'shared-session', startedAt: new Date('2026-12-17T19:00:00.000Z') };
+      const prisma = {
+        customer: {
+          count: jest.fn().mockResolvedValue(1),
+          findMany: jest.fn().mockResolvedValue([{
+            id: 'cust-2',
+            name: 'Ashutosh',
+            phone: '+919935712665',
+            email: null,
+            isBlocked: false,
+            createdAt: new Date('2026-12-17T19:03:00.000Z'),
+            sessions: [],
+            orders: [
+              { status: 'COMPLETED', totalAmount: new Decimal(200), _count: { complaints: 0 }, diningSession: shared },
+              { status: 'COMPLETED', totalAmount: new Decimal(50), _count: { complaints: 0 }, diningSession: shared },
+            ],
+          }]),
+        },
+      };
+      const service = new AdminDashboardService(prisma as never, { record: jest.fn() } as never);
+
+      const result = await service.listCustomers(admin, {});
+
+      expect(result.items[0]).toMatchObject({
+        visits: 1,
+        orders: 2,
+        lifetimeSpend: '250',
+        lastVisit: shared.startedAt,
+      });
+    });
+
     it('scopes a manager to customers who visited their branch', async () => {
       const prisma = {
         staffAssignment: {
@@ -181,7 +223,12 @@ describe('AdminDashboardService', () => {
 
       expect(prisma.customer.findMany).toHaveBeenCalledWith(expect.objectContaining({
         where: expect.objectContaining({
-          sessions: { some: { branchId: { in: ['branch-1'] } } },
+          AND: [{
+            OR: [
+              { sessions: { some: { branchId: { in: ['branch-1'] } } } },
+              { orders: { some: { diningSession: { branchId: { in: ['branch-1'] } } } } },
+            ],
+          }],
         }),
         include: expect.objectContaining({
           sessions: expect.objectContaining({
@@ -439,7 +486,10 @@ describe('AdminDashboardService', () => {
         complaint: { findMany: jest.fn().mockResolvedValue([]) },
         rating: { findMany: jest.fn().mockResolvedValue([]) },
         staffAssignment: { findMany: jest.fn().mockResolvedValue([{ branchId: 'branch-1' }]) },
-        diningSession: { findFirst: jest.fn().mockResolvedValue({ id: 'session-1' }) },
+        diningSession: {
+          findFirst: jest.fn().mockResolvedValue({ id: 'session-1' }),
+          findMany: jest.fn().mockResolvedValue([]),
+        },
         ...overrides,
       };
     }
@@ -450,7 +500,13 @@ describe('AdminDashboardService', () => {
 
       const result = await service.customerDetail(manager, 'cust-1');
 
-      expect(result).toMatchObject({ id: 'cust-1', complaints: [], ratings: [] });
+      expect(result).toMatchObject({ id: 'cust-1', sessions: [], complaints: [], ratings: [] });
+      expect(prisma.diningSession.findMany).toHaveBeenCalledWith(expect.objectContaining({
+        where: {
+          branchId: { in: ['branch-1'] },
+          OR: [{ customerId: 'cust-1' }, { orders: { some: { customerId: 'cust-1', deletedAt: null } } }],
+        },
+      }));
       expect(prisma.complaint.findMany).toHaveBeenCalledWith(expect.objectContaining({
         where: {
           order: { customerId: 'cust-1', deletedAt: null, diningSession: { branchId: { in: ['branch-1'] } } },
@@ -478,14 +534,14 @@ describe('AdminDashboardService', () => {
       }));
     });
 
-    it('refuses to clear the last contact detail', async () => {
+    it('refuses a save that leaves the customer without an email', async () => {
       const prisma = customerPrisma();
       prisma.customer.findFirst
         .mockResolvedValueOnce({ id: 'cust-1' })
         .mockResolvedValueOnce({ phone: '9876543210', email: null });
       const service = new AdminDashboardService(prisma as never, { record: jest.fn() } as never);
 
-      await expect(service.updateCustomer(admin, 'cust-1', { phone: null }))
+      await expect(service.updateCustomer(admin, 'cust-1', { name: 'Alex' }))
         .rejects.toMatchObject({ response: { code: 'CUSTOMER_CONTACT_REQUIRED' } });
       expect(prisma.customer.update).not.toHaveBeenCalled();
     });
@@ -498,7 +554,7 @@ describe('AdminDashboardService', () => {
         .mockResolvedValueOnce({ id: 'cust-2' });
       const service = new AdminDashboardService(prisma as never, { record: jest.fn() } as never);
 
-      await expect(service.updateCustomer(admin, 'cust-1', { email: 'taken@example.com' }))
+      await expect(service.updateCustomer(admin, 'cust-1', { phone: '9876543210', email: 'taken@example.com' }))
         .rejects.toMatchObject({ response: { code: 'CUSTOMER_IDENTITY_CONFLICT' } });
     });
   });

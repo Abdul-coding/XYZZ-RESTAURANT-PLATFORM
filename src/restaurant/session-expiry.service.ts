@@ -5,7 +5,7 @@ import { DiningSessionStatus, OrderStatus, PaymentIntentStatus, Prisma, TableSta
 import { PrismaService } from '../database/prisma.service';
 import { AuditLogService } from './audit-log.service';
 import { EVENT_PUBLISHER, EventPublisher } from './event-publisher';
-import { EMPTY_SESSION_TIMEOUT_MS, lockActiveDiningSession } from './session-access';
+import { EMPTY_SESSION_TIMEOUT_MS, lockActiveDiningSession, SETTLE_GRACE_MS } from './session-access';
 
 const SWEEP_INTERVAL_MS = 60_000;
 
@@ -81,11 +81,14 @@ export class SessionExpiryService implements OnModuleInit, OnModuleDestroy {
     return expired;
   }
 
-  async settleFinishedSessions() {
+  async settleFinishedSessions(now = new Date()) {
+    const cutoff = new Date(now.getTime() - SETTLE_GRACE_MS);
     const candidates = await this.prisma.diningSession.findMany({
       where: {
         status: DiningSessionStatus.ACTIVE,
+        lastActiveAt: { lte: cutoff },
         AND: [
+          { orders: { none: { completedAt: { gt: cutoff } } } },
           { orders: { some: {} } },
           { orders: { none: { status: { notIn: [OrderStatus.COMPLETED, OrderStatus.CANCELLED] } } } },
           { paymentIntents: { none: { status: PaymentIntentStatus.PAYMENT_PENDING } } },

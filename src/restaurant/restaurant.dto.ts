@@ -1,7 +1,7 @@
 import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
 import { Transform, Type } from 'class-transformer';
 import {
-  ArrayMaxSize, ArrayMinSize, IsArray, IsBoolean, IsEmail, IsEnum, IsIn, IsInt,
+  ArrayMaxSize, ArrayMinSize, IsArray, IsBoolean, IsEmail, IsEnum, IsIn, IsInt, IsNotEmpty,
   IsDateString, IsNumber, IsOptional, IsString, IsUrl, IsUUID, Max, Min, MinLength,
   ValidateNested,
 } from 'class-validator';
@@ -148,11 +148,11 @@ export class IdentifyCustomerDto {
   @ApiProperty({ format: 'uuid' })
   @IsUUID() diningSessionId!: string;
 
-  @ApiPropertyOptional({ example: '+919876543210' })
-  @IsOptional() @IsString() phone?: string;
+  @ApiProperty({ example: '+919876543210' })
+  @IsString() @IsNotEmpty() phone!: string;
 
-  @ApiPropertyOptional({ example: 'alex@xyzz.com' })
-  @IsOptional() @IsEmail() email?: string;
+  @ApiProperty({ example: 'alex@xyzz.com' })
+  @IsEmail() email!: string;
 
   @ApiPropertyOptional({ example: 'Alex' })
   @IsOptional() @IsString() name?: string;
@@ -176,11 +176,11 @@ export class AssistedOrderDto extends CalculateCartDto {
   @ApiProperty({ format: 'uuid' })
   @IsUUID() tableId!: string;
 
-  @ApiPropertyOptional({ example: '+919876543210' })
-  @IsOptional() @IsString() phone?: string;
+  @ApiProperty({ example: '+919876543210' })
+  @IsString() @IsNotEmpty() phone!: string;
 
-  @ApiPropertyOptional({ example: 'alex@xyzz.com' })
-  @IsOptional() @IsEmail() email?: string;
+  @ApiProperty({ example: 'alex@xyzz.com' })
+  @IsEmail() email!: string;
 
   @ApiPropertyOptional({ example: 'Alex' })
   @IsOptional() @IsString() name?: string;

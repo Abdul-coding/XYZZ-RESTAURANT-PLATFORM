@@ -12,12 +12,13 @@ import { UserRole } from '../generated/prisma/client';
 import {
   AdminAuditLogsQueryDto, AdminBillsQueryDto, AdminComplaintsQueryDto, AdminCustomersQueryDto,
   AdminDateRangeQueryDto, AdminPageQueryDto, AdminPaymentsQueryDto, AdminRatingsQueryDto,
-  AdminTipsQueryDto, BlockCustomerDto, CreateOfferDto, CreateTaxConfigurationDto, OffersQueryDto,
-  ReassignBillDto, SalesByItemQueryDto, TaxConfigurationsQueryDto, UpdateBranchDto,
+  AdminTipsQueryDto, BlockCustomerDto, CreateOfferDto, CreateTaxConfigurationDto, FeedbackReportQueryDto,
+  OffersQueryDto, ReassignBillDto, ReportLimitQueryDto, ReportRangeQueryDto, SalesByItemQueryDto, SalesSummaryQueryDto, TaxConfigurationsQueryDto, UpdateBranchDto,
   UpdateComplaintDto, UpdateCustomerDto,
 } from './admin-dashboard.dto';
 import { AdminDashboardService } from './admin-dashboard.service';
 import { AdminRecordsService } from './admin-records.service';
+import { AdminReportsService } from './admin-reports.service';
 import { AdminSetupService } from './admin-setup.service';
 
 @ApiTags('Admin Dashboard')
@@ -31,6 +32,7 @@ export class AdminDashboardController {
     private readonly dashboard: AdminDashboardService,
     private readonly records: AdminRecordsService,
     private readonly setup: AdminSetupService,
+    private readonly reports: AdminReportsService,
   ) {}
 
   @ApiOperation({ summary: 'Dashboard overview metrics' })
@@ -45,6 +47,76 @@ export class AdminDashboardController {
   @Get('reports/sales-by-item')
   salesByItem(@Query() query: SalesByItemQueryDto, @Req() req: StaffRequest) {
     return this.dashboard.salesByItem(req.user!, query);
+  }
+
+  @ApiOperation({
+    summary: 'Sales summary report',
+    description: 'Gross, refunds, net, tax, orders, and average order value per day, week, or month. Cancelled orders are counted separately and left out of revenue.',
+  })
+  @ApiOkResponse({ type: ApiSuccessResponseDto })
+  @Get('reports/sales-summary')
+  salesSummary(@Query() query: SalesSummaryQueryDto, @Req() req: StaffRequest) {
+    return this.reports.salesSummary(req.user!, query);
+  }
+
+  @ApiOperation({
+    summary: 'Payments report',
+    description: 'Collected bills by channel and collection method, with cash, card, and UPI collected per waiter.',
+  })
+  @ApiOkResponse({ type: ApiSuccessResponseDto })
+  @Get('reports/payments')
+  paymentsReport(@Query() query: ReportRangeQueryDto, @Req() req: StaffRequest) {
+    return this.reports.payments(req.user!, query);
+  }
+
+  @ApiOperation({
+    summary: 'Refunds and cancellations report',
+    description: 'Refund count and amount by staff member, and cancellations by source, reason, and staff member.',
+  })
+  @ApiOkResponse({ type: ApiSuccessResponseDto })
+  @Get('reports/refunds')
+  refundsReport(@Query() query: ReportRangeQueryDto, @Req() req: StaffRequest) {
+    return this.reports.refunds(req.user!, query);
+  }
+
+  @ApiOperation({
+    summary: 'Service times report',
+    description: 'Bill wait, time to start, prep, delivery, and total time in seconds: count, average, and 90th percentile.',
+  })
+  @ApiOkResponse({ type: ApiSuccessResponseDto })
+  @Get('reports/service-times')
+  serviceTimes(@Query() query: ReportRangeQueryDto, @Req() req: StaffRequest) {
+    return this.reports.serviceTimes(req.user!, query);
+  }
+
+  @ApiOperation({
+    summary: 'Staff performance report',
+    description: 'Per waiter: orders assigned and served, bills collected, average delivery time, tips, and ratings.',
+  })
+  @ApiOkResponse({ type: ApiSuccessResponseDto })
+  @Get('reports/staff-performance')
+  staffPerformance(@Query() query: ReportRangeQueryDto, @Req() req: StaffRequest) {
+    return this.reports.staffPerformance(req.user!, query);
+  }
+
+  @ApiOperation({
+    summary: 'Customer insights report',
+    description: 'New vs returning customers, visits per customer, and top customers by spend.',
+  })
+  @ApiOkResponse({ type: ApiSuccessResponseDto })
+  @Get('reports/customers')
+  customersReport(@Query() query: ReportLimitQueryDto, @Req() req: StaffRequest) {
+    return this.reports.customers(req.user!, query);
+  }
+
+  @ApiOperation({
+    summary: 'Feedback report',
+    description: 'Rating trend and distribution, complaint categories, and complaint resolution time.',
+  })
+  @ApiOkResponse({ type: ApiSuccessResponseDto })
+  @Get('reports/feedback')
+  feedbackReport(@Query() query: FeedbackReportQueryDto, @Req() req: StaffRequest) {
+    return this.reports.feedback(req.user!, query);
   }
 
   @ApiOperation({ summary: 'List payment intents and pending table bills' })
@@ -184,7 +256,7 @@ export class AdminDashboardController {
 
   @ApiOperation({
     summary: 'Edit customer name, phone or email',
-    description: 'Send null to clear phone or email. A customer must keep at least one of them. 409 if another customer already uses the phone or email.',
+    description: 'Phone and email are both required: a save that leaves either one empty is rejected with 400. 409 if another customer already uses the phone or email.',
   })
   @ApiParam({ name: 'id', format: 'uuid' })
   @ApiBody({ type: UpdateCustomerDto })

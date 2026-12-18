@@ -1,4 +1,4 @@
-import { ForbiddenException } from '@nestjs/common';
+import { ForbiddenException, NotFoundException } from '@nestjs/common';
 import { UserRole } from '../generated/prisma/client';
 import { RestaurantService } from './restaurant.service';
 
@@ -122,5 +122,47 @@ describe('RestaurantService menu editing', () => {
       false,
     )).resolves.toEqual({ id: 'item-1', isAvailable: false });
     expect(audit.record).toHaveBeenCalledWith(expect.objectContaining({ action: 'MENU_ITEM_UNAVAILABLE' }));
+  });
+
+  it('soft deletes an item so past orders keep their reference', async () => {
+    const update = jest.fn().mockImplementation(({ data }: { data: { deletedAt: Date } }) =>
+      Promise.resolve({ id: 'item-1', deletedAt: data.deletedAt }));
+    const prisma = {
+      menuItem: { findFirst: jest.fn().mockResolvedValue(item), update },
+      branch: { findFirst: jest.fn().mockResolvedValue({ id: 'branch-1' }) },
+    };
+    const { restaurant, audit } = service(prisma);
+
+    const deleted = await restaurant.deleteMenuItem(actor, 'item-1');
+
+    expect(deleted.deletedAt).toBeInstanceOf(Date);
+    expect(update).toHaveBeenCalledWith(expect.objectContaining({
+      where: { id: 'item-1' },
+      data: { deletedAt: expect.any(Date), isAvailable: false },
+    }));
+    expect(audit.record).toHaveBeenCalledWith(expect.objectContaining({ action: 'MENU_ITEM_DELETED', resourceId: 'item-1' }));
+  });
+
+  it('returns not found for an item that is already deleted', async () => {
+    const update = jest.fn();
+    const prisma = { menuItem: { findFirst: jest.fn().mockResolvedValue(null), update } };
+    const { restaurant } = service(prisma);
+
+    await expect(restaurant.deleteMenuItem(actor, 'item-1')).rejects.toBeInstanceOf(NotFoundException);
+    expect(update).not.toHaveBeenCalled();
+  });
+
+  it('refuses a manager who is not assigned to the item branch on delete', async () => {
+    const update = jest.fn();
+    const prisma = {
+      menuItem: { findFirst: jest.fn().mockResolvedValue(item), update },
+      branch: { findFirst: jest.fn().mockResolvedValue({ id: 'branch-1' }) },
+      staffAssignment: { findUnique: jest.fn().mockResolvedValue(null) },
+    };
+    const { restaurant } = service(prisma);
+
+    await expect(restaurant.deleteMenuItem({ sub: 'manager-1', role: UserRole.MANAGER }, 'item-1'))
+      .rejects.toBeInstanceOf(ForbiddenException);
+    expect(update).not.toHaveBeenCalled();
   });
 });

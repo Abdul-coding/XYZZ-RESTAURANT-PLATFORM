@@ -16,6 +16,7 @@ import {
   actorSelect, branchSelect, notFound, resolveBranchScope, StaffActor, withAuditActors,
 } from './admin-scope';
 import { normalizePhone } from './customer-identity';
+import { refundSelect } from './refund.service';
 
 const DETAIL_LIMIT = 50;
 
@@ -208,33 +209,44 @@ export class AdminDashboardService {
     return { items, page, size, total };
   }
 
+  /** Refund ledger: one row per refund action, newest first, with its reason. */
   async refunds(actor: StaffActor, query: AdminPageQueryDto) {
     const branchIds = await this.branchScope(actor, query.branchId);
     const { page, size } = this.page(query);
-    const where: Prisma.PaymentWhereInput = {
-      status: PaymentStatus.REFUNDED,
+    const where: Prisma.RefundWhereInput = {
       ...(query.from || query.to ? {
-        refundedAt: {
+        createdAt: {
           gte: query.from ? new Date(query.from) : undefined,
           lte: query.to ? new Date(query.to) : undefined,
         },
       } : {}),
       ...(branchIds ? { order: { diningSession: { branchId: { in: branchIds } } } } : {}),
     };
-    const [total, items] = await Promise.all([
-      this.prisma.payment.count({ where }),
-      this.prisma.payment.findMany({
+    const [total, sum, items] = await Promise.all([
+      this.prisma.refund.count({ where }),
+      this.prisma.refund.aggregate({ where, _sum: { amount: true }, _avg: { percent: true } }),
+      this.prisma.refund.findMany({
         where,
-        orderBy: { refundedAt: 'desc' },
+        orderBy: { createdAt: 'desc' },
         skip: (page - 1) * size,
         take: size,
-        include: {
-          refundedBy: { select: { id: true, firstName: true, lastName: true } },
-          order: { select: { id: true, orderNumber: true, totalAmount: true } },
+        select: {
+          ...refundSelect,
+          order: { select: { id: true, orderNumber: true, totalAmount: true, refundStatus: true } },
+          payment: { select: { id: true, provider: true, providerReference: true, amount: true } },
         },
       }),
     ]);
-    return { items, page, size, total };
+    return {
+      items,
+      page,
+      size,
+      total,
+      summary: {
+        amount: (sum._sum.amount ?? zero()).toDecimalPlaces(2),
+        averagePercent: (sum._avg.percent ?? zero()).toDecimalPlaces(2),
+      },
+    };
   }
 
   async ratings(actor: StaffActor, query: AdminRatingsQueryDto) {
@@ -443,7 +455,19 @@ export class AdminDashboardService {
             ],
           }
         : {}),
-      ...(branchIds ? { sessions: { some: { branchId: { in: branchIds } } } } : {}),
+      // A table shares one dining session, and the session keeps only the guest who identified
+      // last. Guests who ordered at a shared table are linked through their orders, not the
+      // session, so a branch counts them when they have either one there.
+      ...(branchIds
+        ? {
+            AND: [{
+              OR: [
+                { sessions: { some: { branchId: { in: branchIds } } } },
+                { orders: { some: { diningSession: { branchId: { in: branchIds } } } } },
+              ],
+            }],
+          }
+        : {}),
     };
 
     const sessionWhere: Prisma.DiningSessionWhereInput | undefined = branchIds
@@ -463,13 +487,14 @@ export class AdminDashboardService {
         include: {
           sessions: {
             where: sessionWhere,
-            select: { startedAt: true },
+            select: { id: true, startedAt: true },
             orderBy: { startedAt: 'desc' },
           },
           orders: {
             where: orderWhere,
             select: {
               status: true,
+              diningSession: { select: { id: true, startedAt: true } },
               totalAmount: true,
               _count: { select: { complaints: true } },
             },
@@ -484,6 +509,13 @@ export class AdminDashboardService {
           order.status === OrderStatus.CANCELLED ? sum : sum.add(order.totalAmount)
         ), zero());
         const complaints = customer.orders.reduce((sum, order) => sum + order._count.complaints, 0);
+        const visits = new Map<string, Date>();
+        for (const session of customer.sessions) visits.set(session.id, session.startedAt);
+        for (const order of customer.orders) visits.set(order.diningSession.id, order.diningSession.startedAt);
+        const lastVisit = [...visits.values()].reduce<Date | null>(
+          (latest, startedAt) => (!latest || startedAt > latest ? startedAt : latest),
+          null,
+        );
         return {
           id: customer.id,
           name: customer.name,
@@ -491,10 +523,10 @@ export class AdminDashboardService {
           email: customer.email,
           isBlocked: customer.isBlocked,
           createdAt: customer.createdAt,
-          visits: customer.sessions.length,
+          visits: visits.size,
           orders: customer.orders.length,
           lifetimeSpend: lifetimeSpend.toString(),
-          lastVisit: customer.sessions[0]?.startedAt ?? null,
+          lastVisit,
           complaints,
         };
       }),
@@ -519,20 +551,6 @@ export class AdminDashboardService {
         isBlocked: true,
         blockedAt: true,
         createdAt: true,
-        sessions: {
-          where: branchIds ? { branchId: { in: branchIds } } : undefined,
-          orderBy: { startedAt: 'desc' },
-          take: DETAIL_LIMIT,
-          select: {
-            id: true,
-            startedAt: true,
-            endedAt: true,
-            status: true,
-            totalSpend: true,
-            branch: { select: branchSelect },
-            table: { select: { tableNumber: true } },
-          },
-        },
         orders: {
           where: { deletedAt: null, ...inBranches },
           orderBy: { createdAt: 'desc' },
@@ -550,7 +568,25 @@ export class AdminDashboardService {
     });
     if (!customer) notFound('Customer not found');
     const orderScope: Prisma.OrderWhereInput = { customerId, deletedAt: null, ...inBranches };
-    const [complaints, ratings] = await Promise.all([
+    const [sessions, complaints, ratings] = await Promise.all([
+      // Visits include shared-table sessions where this guest ordered but someone else identified last.
+      this.prisma.diningSession.findMany({
+        where: {
+          ...(branchIds ? { branchId: { in: branchIds } } : {}),
+          OR: [{ customerId }, { orders: { some: { customerId, deletedAt: null } } }],
+        },
+        orderBy: { startedAt: 'desc' },
+        take: DETAIL_LIMIT,
+        select: {
+          id: true,
+          startedAt: true,
+          endedAt: true,
+          status: true,
+          totalSpend: true,
+          branch: { select: branchSelect },
+          table: { select: { tableNumber: true } },
+        },
+      }),
       this.prisma.complaint.findMany({
         where: { order: orderScope },
         orderBy: { createdAt: 'desc' },
@@ -577,7 +613,7 @@ export class AdminDashboardService {
         },
       }),
     ]);
-    return { ...customer, complaints, ratings };
+    return { ...customer, sessions, complaints, ratings };
   }
 
   async updateCustomer(actor: StaffActor, customerId: string, dto: UpdateCustomerDto) {
@@ -590,15 +626,15 @@ export class AdminDashboardService {
 
     const data: Prisma.CustomerUpdateInput = {};
     if (dto.name !== undefined) data.name = dto.name || null;
-    if (dto.phone !== undefined) data.phone = dto.phone === null ? null : normalizePhone(dto.phone) ?? null;
-    if (dto.email !== undefined) data.email = dto.email === null ? null : dto.email.trim().toLowerCase() || null;
+    if (dto.phone !== undefined) data.phone = normalizePhone(dto.phone) ?? null;
+    if (dto.email !== undefined) data.email = dto.email.trim().toLowerCase() || null;
 
     const phone = data.phone !== undefined ? data.phone as string | null : current.phone;
     const email = data.email !== undefined ? data.email as string | null : current.email;
-    if (!phone && !email) {
+    if (!phone || !email) {
       throw new BadRequestException({
         code: 'CUSTOMER_CONTACT_REQUIRED',
-        message: 'A customer needs a phone number or an email',
+        message: 'A customer needs both a phone number and an email',
       });
     }
     const clashes: Prisma.CustomerWhereInput[] = [];
@@ -724,7 +760,10 @@ export class AdminDashboardService {
         });
       }
       const visited = await this.prisma.diningSession.findFirst({
-        where: { customerId, branchId: { in: branchIds } },
+        where: {
+          branchId: { in: branchIds },
+          OR: [{ customerId }, { orders: { some: { customerId } } }],
+        },
         select: { id: true },
       });
       if (!visited) {

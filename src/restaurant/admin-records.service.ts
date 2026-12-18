@@ -1,13 +1,15 @@
 import { Injectable } from '@nestjs/common';
-import { ComplaintStatus, UserRole } from '../generated/prisma/client';
+import { ComplaintStatus, PaymentStatus, UserRole } from '../generated/prisma/client';
 import { PrismaService } from '../database/prisma.service';
 import { AuditLogService } from './audit-log.service';
 import {
   actorSelect, assertBranchInScope, branchSelect, customerSelect, notFound, StaffActor,
   withAuditActors,
 } from './admin-scope';
+import { refundableAmount, refundSelect } from './refund.service';
 
 const AUDIT_LIMIT = 50;
+const REFUNDABLE: PaymentStatus[] = [PaymentStatus.SUCCESS, PaymentStatus.REFUNDED];
 
 /** Read-only detail pages (order, complaint, staff) plus complaint status changes. */
 @Injectable()
@@ -84,6 +86,7 @@ export class AdminRecordsService {
             refundedAt: true,
           },
         },
+        refunds: { orderBy: { createdAt: 'desc' }, select: refundSelect },
         ratings: { take: 1, select: { id: true, rating: true, feedback: true, createdAt: true } },
         complaints: {
           orderBy: { createdAt: 'desc' },
@@ -112,8 +115,10 @@ export class AdminRecordsService {
     });
 
     const { ratings, ...rest } = order;
+    const captured = order.payments.filter((payment) => REFUNDABLE.includes(payment.status));
     return {
       ...rest,
+      refundableAmount: refundableAmount(captured).toDecimalPlaces(2),
       rating: ratings[0] ?? null,
       audit: await withAuditActors(this.prisma, logs),
     };

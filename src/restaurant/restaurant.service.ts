@@ -19,7 +19,8 @@ import {
 } from './restaurant.dto';
 import { AuditLogService } from './audit-log.service';
 import { EVENT_PUBLISHER, EventPublisher } from './event-publisher';
-import { assertActiveSession, lockActiveDiningSession } from './session-access';
+import { OPEN_ORDER_STATUSES, rollupOrderStatus } from './order-status';
+import { assertActiveSession, assertReadableSession, lockActiveDiningSession } from './session-access';
 import { SessionExpiryService } from './session-expiry.service';
 import { customerTableUrl, tableQrPng } from './table-qr';
 import { WaiterAssignmentService } from './waiter-assignment.service';
@@ -138,8 +139,19 @@ export class RestaurantService {
     });
     return session;
   }
+  /** Read-only customer access: an ACTIVE or COMPLETED visit, so guests can keep tracking after it settles. */
+  async requireReadableSession(sessionId: string, token?: string) {
+    const session = await this.prisma.diningSession.findUnique({ where: { id: sessionId } });
+    assertReadableSession(session, token);
+    if (session.status === DiningSessionStatus.ACTIVE) {
+      await this.prisma.diningSession.update({
+        where: { id: session.id }, data: { lastActiveAt: new Date() },
+      });
+    }
+    return session;
+  }
   session(id: string, token?: string) {
-    return this.requireSession(id, token);
+    return this.requireReadableSession(id, token);
   }
   async closeSession(id: string, token?: string) {
     await this.requireSession(id, token);
@@ -262,6 +274,24 @@ export class RestaurantService {
       resourceId: id,
     });
     return updated;
+  }
+  async deleteMenuItem(actor: { sub: string; role: UserRole }, id: string) {
+    const item = await this.prisma.menuItem.findFirst({ where: { id, deletedAt: null } });
+    if (!item) throw new NotFoundException({ code: 'MENU_ITEM_NOT_FOUND', message: 'Menu item not found' });
+    await this.assertBranchAccess(actor, item.branchId);
+    // Soft delete: past orders and bills keep pointing at the item, so the row stays.
+    const deleted = await this.prisma.menuItem.update({
+      where: { id },
+      data: { deletedAt: new Date(), isAvailable: false },
+      select: { id: true, deletedAt: true },
+    });
+    await this.audit.record({
+      actorId: actor.sub,
+      action: 'MENU_ITEM_DELETED',
+      resourceType: 'MenuItem',
+      resourceId: id,
+    });
+    return deleted;
   }
   async adminMenu(actor: { sub: string; role: UserRole }, branchId: string) {
     await this.assertBranchAccess(actor, branchId);
@@ -552,11 +582,11 @@ export class RestaurantService {
       where: { id }, include: { items: { include: { addons: true } }, payments: true },
     });
     if (!order) throw new NotFoundException({ code: 'ORDER_NOT_FOUND', message: 'Order not found' });
-    await this.requireSession(order.diningSessionId, token);
+    await this.requireReadableSession(order.diningSessionId, token);
     return order;
   }
   async sessionOrders(sessionId: string, token?: string) {
-    await this.requireSession(sessionId, token);
+    await this.requireReadableSession(sessionId, token);
     return this.prisma.order.findMany({
       where: { diningSessionId: sessionId }, include: { items: true }, orderBy: { createdAt: 'desc' },
     });
@@ -566,7 +596,7 @@ export class RestaurantService {
     return this.prisma.order.findMany({
       where: {
         diningSession: { branchId },
-        status: { in: [OrderStatus.ORDER_PLACED, OrderStatus.PREPARING] },
+        status: { in: OPEN_ORDER_STATUSES },
       },
       include: { items: true, diningSession: { include: { table: true } } },
       orderBy: { createdAt: 'asc' },
@@ -599,6 +629,13 @@ export class RestaurantService {
     this.events.publish(`session:${order.diningSessionId}`, 'order.preparing', order);
     return order;
   }
+  /** Moves a PREPARING order to READY once all its items are ready or delivered; returns the order if it changed. */
+  private async rollUpOrder(tx: Prisma.TransactionClient, orderId: string) {
+    const order = await tx.order.findUnique({ where: { id: orderId }, include: { items: { select: { status: true } } } });
+    if (!order || order.status !== OrderStatus.PREPARING) return null;
+    if (rollupOrderStatus(order.items) !== OrderStatus.READY) return null;
+    return tx.order.update({ where: { id: orderId }, data: { status: OrderStatus.READY } });
+  }
   async markReady(itemId: string, actor: { sub: string; role: UserRole }) {
     const target = await this.prisma.orderItem.findUnique({
       where: { id: itemId }, include: { order: { include: { diningSession: { select: { branchId: true } } } } },
@@ -624,11 +661,19 @@ export class RestaurantService {
         resourceId: updated.id,
         metadata: { orderId: updated.orderId, diningSessionId: updated.order.diningSessionId },
       }, tx);
-      return updated;
+      const readyOrder = await this.rollUpOrder(tx, updated.orderId);
+      return { ...updated, order: readyOrder ?? updated.order, orderBecameReady: Boolean(readyOrder) };
     });
-    this.events.publish(`session:${item.order.diningSessionId}`, 'order_item.ready', item);
-    if (item.order.waiterId) this.events.publish(`waiter:${item.order.waiterId}`, 'order_item.ready', item);
-    return item;
+    const { orderBecameReady, ...payload } = item;
+    this.events.publish(`session:${item.order.diningSessionId}`, 'order_item.ready', payload);
+    if (item.order.waiterId) this.events.publish(`waiter:${item.order.waiterId}`, 'order_item.ready', payload);
+    if (orderBecameReady) {
+      const branchId = target.order.diningSession.branchId;
+      this.events.publish(`session:${item.order.diningSessionId}`, 'order.ready', item.order);
+      this.events.publish(`kitchen:${branchId}`, 'order.ready', item.order);
+      if (item.order.waiterId) this.events.publish(`waiter:${item.order.waiterId}`, 'order.ready', item.order);
+    }
+    return payload;
   }
   assignedOrders(waiterId: string) {
     return this.prisma.order.findMany({
@@ -662,11 +707,13 @@ export class RestaurantService {
         resourceId: item.id,
         metadata: { orderId: item.orderId, diningSessionId: item.order.diningSessionId },
       }, tx);
-      const remaining = await tx.orderItem.count({
-        where: { orderId: found.orderId, status: { not: OrderItemStatus.DELIVERED } },
-      });
+      const siblings = await tx.orderItem.findMany({ where: { orderId: found.orderId }, select: { status: true } });
+      const next = rollupOrderStatus(siblings);
       let completedOrder = null;
-      if (!remaining) {
+      if (next !== OrderStatus.COMPLETED && next !== found.order.status) {
+        await tx.order.update({ where: { id: found.orderId }, data: { status: next } });
+      }
+      if (next === OrderStatus.COMPLETED) {
         completedOrder = await tx.order.update({
           where: { id: found.orderId }, data: { status: OrderStatus.COMPLETED, completedAt: new Date() },
         });
@@ -678,22 +725,34 @@ export class RestaurantService {
           resourceId: completedOrder.id,
           metadata: { diningSessionId: completedOrder.diningSessionId },
         }, tx);
-        const settled = await this.sessions.settleSession(completedOrder.diningSessionId, tx);
-        return { item, completedOrder, settled };
+        // The visit stays open so the guest can keep tracking, rating and tipping;
+        // SessionExpiryService settles it after a quiet grace period.
       }
-      return { item, completedOrder, settled: null };
+      return { item, completedOrder, branchId: found.order.diningSession.branchId };
     });
     const item = result.item;
     this.events.publish(`session:${item.order.diningSessionId}`, 'order_item.delivered', item);
     if (result.completedOrder) {
       this.events.publish(`session:${result.completedOrder.diningSessionId}`, 'order.completed', result.completedOrder);
+      this.events.publish(`kitchen:${result.branchId}`, 'order.completed', result.completedOrder);
     }
-    if (result.settled) this.publishSessionCompleted(result.settled);
     return item;
   }
   async rating(dto: RatingDto, token?: string) {
     await this.authorizeFeedback(dto.orderId, token);
-    return this.prisma.rating.create({ data: dto });
+    const alreadyRated = () => new ConflictException({
+      code: 'ALREADY_RATED',
+      message: 'You have already rated this order',
+    });
+    // One rating per order (unique orderId): answer a repeat with 409, not a database error.
+    const existing = await this.prisma.rating.findUnique({ where: { orderId: dto.orderId }, select: { id: true } });
+    if (existing) throw alreadyRated();
+    try {
+      return await this.prisma.rating.create({ data: dto });
+    } catch (error) {
+      if (error instanceof PrismaClientKnownRequestError && error.code === 'P2002') throw alreadyRated();
+      throw error;
+    }
   }
   async complaint(dto: ComplaintDto, token?: string) {
     await this.authorizeFeedback(dto.orderId, token);
@@ -872,6 +931,8 @@ export class RestaurantService {
           id: true,
           orderNumber: true,
           createdAt: true,
+          completedAt: true,
+          cancelledAt: true,
           status: true,
           refundStatus: true,
           totalAmount: true,
@@ -888,6 +949,8 @@ export class RestaurantService {
         id: order.id,
         orderNumber: order.orderNumber,
         createdAt: order.createdAt,
+        completedAt: order.completedAt,
+        cancelledAt: order.cancelledAt,
         status: order.status,
         refundStatus: order.refundStatus,
         totalAmount: order.totalAmount,
@@ -1042,7 +1105,7 @@ export class RestaurantService {
     if (!assignments.length) return [];
 
     const userIds = assignments.map((assignment) => assignment.userId);
-    const openStatuses = [OrderStatus.ORDER_PLACED, OrderStatus.PREPARING];
+    const openStatuses = OPEN_ORDER_STATUSES;
     const [orders, bills] = await Promise.all([
       this.prisma.order.groupBy({
         by: ['waiterId'],
@@ -1089,7 +1152,7 @@ export class RestaurantService {
     const openOrders = await this.prisma.order.count({
       where: {
         waiterId: assignment.userId,
-        status: { in: [OrderStatus.ORDER_PLACED, OrderStatus.PREPARING] },
+        status: { in: OPEN_ORDER_STATUSES },
         diningSession: { branchId: assignment.branchId },
       },
     });
