@@ -2,7 +2,8 @@
 
 Production-oriented NestJS MVP implementing the approved V1 backend architecture:
 
-- QR dining sessions with anonymous session tokens
+- Private QR dining sessions, one per phone, with anonymous session tokens
+- One bill per visit covering all its orders, payments and refunds
 - Branch-specific menus, variants, add-ons, and configurable tax snapshots
 - Payment-before-order workflow with idempotent payment references
 - Load-balanced waiter assignment
@@ -48,9 +49,14 @@ Seeded admin: `admin@xyzz.local` / `ChangeMe123!` (change immediately outside lo
 
 ## Demo payment mode
 
-With `PAYMENT_DEMO_MODE=true`, order creation accepts unique references beginning with
-`demo_pay_`. Production must disable this and connect a signature-verified Razorpay or
-Stripe webhook. The server never accepts an arbitrary client payment-success flag.
+`PAYMENT_DEMO_MODE` in `.env` controls demo payments everywhere. Restart the API after changing it.
+
+- `true`: references beginning with `demo_pay_` are accepted, as well as real payments.
+- `false`, or anything else: only real payments are accepted. Use this in production.
+
+Cash and card collected by a waiter work in both modes. No online gateway is connected yet, so with
+demo mode off the customer app offers "At the table" only. The server never accepts an arbitrary
+client payment-success flag.
 
 API responses follow the project contract:
 

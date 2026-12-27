@@ -38,6 +38,7 @@ describe('CheckoutService', () => {
       { calculateCart: jest.fn() } as never,
       { record: jest.fn() } as never,
       { publish: jest.fn() } as never,
+      { get: jest.fn() } as never,
     );
 
     await expect(checkout.createIntent({
@@ -85,6 +86,7 @@ describe('CheckoutService', () => {
       restaurant as never,
       { record: jest.fn() } as never,
       events as never,
+      { get: jest.fn() } as never,
     );
 
     const bill = await checkout.createIntent({
@@ -133,6 +135,7 @@ describe('CheckoutService', () => {
       { calculateCart: jest.fn().mockResolvedValue({ ...cart, total: 236 }) } as never,
       { record: jest.fn() } as never,
       { publish: jest.fn() } as never,
+      { get: jest.fn() } as never,
     );
 
     await checkout.createIntent({
@@ -165,6 +168,7 @@ describe('CheckoutService', () => {
       { calculateCart: jest.fn() } as never,
       { record: jest.fn() } as never,
       { publish: jest.fn() } as never,
+      { get: jest.fn() } as never,
     );
 
     await expect(checkout.createIntent({
@@ -208,6 +212,7 @@ describe('CheckoutService', () => {
           orderId: 'order-1',
         }),
       },
+      bill: { findUnique: jest.fn().mockResolvedValue({ id: 'session-bill-1' }) },
       order: { create: jest.fn().mockResolvedValue(createdOrder) },
       diningSession: { update: jest.fn() },
     };
@@ -222,14 +227,72 @@ describe('CheckoutService', () => {
       { calculateCart: jest.fn().mockResolvedValue(cart) } as never,
       { record: jest.fn() } as never,
       events as never,
+      { get: jest.fn() } as never,
     );
 
     const order = await checkout.collectBill('bill-1', 'waiter-1', 'CASH');
 
     expect(assignWaiter).not.toHaveBeenCalled();
-    expect(tx.order.create).toHaveBeenCalled();
+    expect(tx.order.create).toHaveBeenCalledWith(expect.objectContaining({
+      data: expect.objectContaining({
+        payments: { create: expect.objectContaining({ billId: 'session-bill-1' }) },
+      }),
+    }));
     expect(order.id).toBe('order-1');
     expect(events.publish).toHaveBeenCalledWith('kitchen:branch-1', 'order.created', createdOrder);
     expect(events.publish).toHaveBeenCalledWith('session:session-1', 'order.created', createdOrder);
+  });
+
+  describe('assistedOrder', () => {
+    const dto = {
+      tableId: 'table-1', branchId: 'branch-1', method: 'CASH' as const,
+      phone: '+919876543210', email: 'alex@xyzz.com',
+      items: [{ menuItemId: 'item-1', quantity: 1 }],
+    };
+
+    async function openedSession(guest: { id: string } | null, ownVisit: object | null) {
+      const findFirst = jest.fn().mockResolvedValue(ownVisit);
+      const prisma = {
+        restaurantTable: { findFirst: jest.fn().mockResolvedValue({ id: 'table-1', branchId: 'branch-1' }) },
+        staffAssignment: { findUnique: jest.fn().mockResolvedValue({ waiterStatus: 'IDLE' }) },
+        diningSession: { findFirst },
+        $transaction: jest.fn(async (fn: (tx: object) => Promise<unknown>) => fn({
+          $queryRaw: jest.fn().mockResolvedValue([{ status: 'ACTIVE' }]),
+          paymentIntent: { create: jest.fn().mockResolvedValue({ id: 'bill-1' }) },
+        })),
+      };
+      const createSession = jest.fn().mockResolvedValue({ id: 'new-visit', sessionToken: 'DST_new' });
+      const identify = jest.fn().mockResolvedValue({ session: { customerId: 'cust-1' }, customer: { id: 'cust-1' } });
+      const checkout = new CheckoutService(
+        prisma as never,
+        { assignSpecificWaiter: jest.fn() } as never,
+        { calculateCart: jest.fn().mockResolvedValue(cart), createSession } as never,
+        { record: jest.fn() } as never,
+        { publish: jest.fn() } as never,
+        { get: jest.fn() } as never,
+        { identify, findExisting: jest.fn().mockResolvedValue(guest) } as never,
+      );
+      jest.spyOn(checkout, 'collectBill').mockResolvedValue({ id: 'order-1' } as never);
+      await checkout.assistedOrder('waiter-1', dto);
+      return { sessionId: identify.mock.calls[0][0], findFirst, createSession };
+    }
+
+    it('joins the guest’s own open visit at that table', async () => {
+      const { sessionId, findFirst, createSession } = await openedSession(
+        { id: 'cust-1' }, { id: 'own-visit', sessionToken: 'DST_own' },
+      );
+      expect(sessionId).toBe('own-visit');
+      expect(createSession).not.toHaveBeenCalled();
+      expect(findFirst).toHaveBeenCalledWith(expect.objectContaining({
+        where: { tableId: 'table-1', customerId: 'cust-1', status: 'ACTIVE' },
+      }));
+    });
+
+    it('opens a new visit for anyone else, even if the table has visits', async () => {
+      expect((await openedSession({ id: 'cust-1' }, null)).sessionId).toBe('new-visit');
+      const stranger = await openedSession(null, { id: 'someone-elses-visit' });
+      expect(stranger.sessionId).toBe('new-visit');
+      expect(stranger.findFirst).not.toHaveBeenCalled();
+    });
   });
 });

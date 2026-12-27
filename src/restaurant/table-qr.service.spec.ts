@@ -17,7 +17,6 @@ describe('RestaurantService table QR', () => {
       {} as never,
       {} as never,
       {} as never,
-      {} as never,
     );
   }
 

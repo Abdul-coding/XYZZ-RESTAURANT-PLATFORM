@@ -28,10 +28,7 @@ describe('SessionExpiryService', () => {
       },
       order: { count: jest.fn().mockResolvedValue(0) },
       paymentIntent: { count: jest.fn().mockResolvedValue(0) },
-      restaurantTable: {
-        findUnique: jest.fn().mockResolvedValue({ id: 'table-1', status: TableStatus.OCCUPIED }),
-        update: jest.fn(),
-      },
+      restaurantTable: { updateMany: jest.fn() },
       auditLog: { create: jest.fn() },
     };
     const prisma = {
@@ -47,8 +44,8 @@ describe('SessionExpiryService', () => {
       where: { id: 'session-1' },
       data: { status: DiningSessionStatus.CANCELLED, endedAt: expect.any(Date) },
     });
-    expect(tx.restaurantTable.update).toHaveBeenCalledWith({
-      where: { id: 'table-1' },
+    expect(tx.restaurantTable.updateMany).toHaveBeenCalledWith({
+      where: { id: 'table-1', status: TableStatus.OCCUPIED },
       data: { status: TableStatus.AVAILABLE },
     });
     expect(publish).toHaveBeenCalledWith('session:session-1', 'session.expired', expect.objectContaining({
@@ -65,7 +62,7 @@ describe('SessionExpiryService', () => {
       diningSession: { findUnique: jest.fn().mockResolvedValue(stale) },
       order: { count: jest.fn().mockResolvedValue(1) },
       paymentIntent: { count: jest.fn() },
-      restaurantTable: { update: jest.fn() },
+      restaurantTable: { updateMany: jest.fn() },
     };
     const prisma = {
       diningSession: { findMany: jest.fn().mockResolvedValue([stale]) },
@@ -74,12 +71,13 @@ describe('SessionExpiryService', () => {
     const { expiry, publish } = service(prisma);
 
     await expect(expiry.expireDueSessions(now)).resolves.toEqual([]);
-    expect(tx.restaurantTable.update).not.toHaveBeenCalled();
+    expect(tx.restaurantTable.updateMany).not.toHaveBeenCalled();
     expect(publish).not.toHaveBeenCalled();
   });
 
   it('closes a visit once every order is finished and nothing is waiting to be paid', async () => {
     const tx = {
+      $queryRaw: jest.fn().mockResolvedValue([{ status: 'ACTIVE' }]),
       diningSession: {
         findUnique: jest.fn().mockResolvedValue(stale),
         update: jest.fn().mockResolvedValue({ ...stale, status: DiningSessionStatus.COMPLETED }),
@@ -104,20 +102,39 @@ describe('SessionExpiryService', () => {
     });
   });
 
-  it('waits a 15-minute quiet grace period before settling a served visit', async () => {
+  it('waits a 45-minute quiet grace period before settling a served visit', async () => {
     const findMany = jest.fn().mockResolvedValue([]);
     const { expiry } = service({ diningSession: { findMany } });
 
     await expiry.settleFinishedSessions(now);
 
-    const cutoff = new Date(now.getTime() - 15 * 60 * 1000);
+    const cutoff = new Date(now.getTime() - 45 * 60 * 1000);
     const where = findMany.mock.calls[0][0].where;
     expect(where.lastActiveAt).toEqual({ lte: cutoff });
     expect(where.AND).toContainEqual({ orders: { none: { completedAt: { gt: cutoff } } } });
+    expect(where.AND).toContainEqual({ orders: { none: { cancelledAt: { gt: cutoff } } } });
+  });
+
+  it('keeps the table occupied while another guest still has an open visit', async () => {
+    const tx = {
+      $queryRaw: jest.fn().mockResolvedValue([{ status: 'ACTIVE' }]),
+      diningSession: {
+        findUnique: jest.fn().mockResolvedValue(stale),
+        update: jest.fn().mockResolvedValue({ ...stale, status: DiningSessionStatus.COMPLETED }),
+        count: jest.fn().mockResolvedValue(1),
+      },
+      order: { count: jest.fn().mockResolvedValueOnce(0).mockResolvedValueOnce(1) },
+      paymentIntent: { count: jest.fn().mockResolvedValue(0) },
+      restaurantTable: { updateMany: jest.fn() },
+    };
+
+    await expect(service({}).expiry.settleSession('session-1', tx as never)).resolves.not.toBeNull();
+    expect(tx.restaurantTable.updateMany).not.toHaveBeenCalled();
   });
 
   it('keeps the table occupied while an order is still open', async () => {
     const tx = {
+      $queryRaw: jest.fn().mockResolvedValue([{ status: 'ACTIVE' }]),
       diningSession: { findUnique: jest.fn().mockResolvedValue(stale), update: jest.fn() },
       order: { count: jest.fn().mockResolvedValue(1) },
       paymentIntent: { count: jest.fn() },
@@ -135,7 +152,7 @@ describe('SessionExpiryService', () => {
       diningSession: { findUnique: jest.fn().mockResolvedValue(stale) },
       order: { count: jest.fn().mockResolvedValue(0) },
       paymentIntent: { count: jest.fn().mockResolvedValue(1) },
-      restaurantTable: { update: jest.fn() },
+      restaurantTable: { updateMany: jest.fn() },
     };
     const prisma = {
       diningSession: { findMany: jest.fn().mockResolvedValue([stale]) },
@@ -143,6 +160,6 @@ describe('SessionExpiryService', () => {
     };
 
     await expect(service(prisma).expiry.expireDueSessions(now)).resolves.toEqual([]);
-    expect(tx.restaurantTable.update).not.toHaveBeenCalled();
+    expect(tx.restaurantTable.updateMany).not.toHaveBeenCalled();
   });
 });

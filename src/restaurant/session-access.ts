@@ -1,9 +1,9 @@
 import { ConflictException, NotFoundException, UnauthorizedException } from '@nestjs/common';
-import { DiningSessionStatus, Prisma } from '../generated/prisma/client';
+import { DiningSessionStatus, Prisma, TableStatus } from '../generated/prisma/client';
 
 export const EMPTY_SESSION_TIMEOUT_MS = 10 * 60 * 1000;
 /** A visit whose orders are all served stays open this long after the last activity, for tracking and feedback. */
-export const SETTLE_GRACE_MS = 15 * 60 * 1000;
+export const SETTLE_GRACE_MS = 45 * 60 * 1000;
 
 const ACTIVE_SESSION_MESSAGE = 'Valid active X-Session-Token required';
 const EXPIRED_SESSION_MESSAGE = 'This table session expired because no order was placed. Scan the QR code again.';
@@ -39,7 +39,11 @@ export function assertReadableSession<T extends { sessionToken: string; status: 
   assertActiveSession(session, token);
 }
 
-export async function lockActiveDiningSession(tx: Prisma.TransactionClient, sessionId: string) {
+export async function lockActiveDiningSession(
+  tx: Prisma.TransactionClient,
+  sessionId: string,
+  message = 'This table session is no longer active. Scan the QR code again.',
+) {
   const rows = await tx.$queryRaw<Array<{ status: string }>>`
     SELECT status::text AS status
     FROM dining_sessions
@@ -49,7 +53,25 @@ export async function lockActiveDiningSession(tx: Prisma.TransactionClient, sess
   if (rows[0]?.status !== DiningSessionStatus.ACTIVE) {
     throw new ConflictException({
       code: 'SESSION_EXPIRED',
-      message: 'This table session is no longer active. Scan the QR code again.',
+      message,
     });
   }
+}
+
+/** Takes the table row lock, so visits opening and closing at once cannot leave the wrong table status. */
+export async function lockTable(tx: Prisma.TransactionClient, tableId: string) {
+  await tx.$queryRaw`SELECT id FROM tables WHERE id = ${tableId} FOR UPDATE`;
+}
+
+/** Frees the table once its last visit has closed. A table that is out of service stays that way. */
+export async function releaseTableIfEmpty(tx: Prisma.TransactionClient, tableId: string) {
+  await lockTable(tx, tableId);
+  const activeSessions = await tx.diningSession.count({
+    where: { tableId, status: DiningSessionStatus.ACTIVE },
+  });
+  if (activeSessions > 0) return;
+  await tx.restaurantTable.updateMany({
+    where: { id: tableId, status: TableStatus.OCCUPIED },
+    data: { status: TableStatus.AVAILABLE },
+  });
 }

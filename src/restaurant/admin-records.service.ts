@@ -44,6 +44,7 @@ export class AdminRecordsService {
             branchId: true,
             table: { select: { id: true, tableNumber: true } },
             branch: { select: branchSelect },
+            bill: { select: { id: true, billNumber: true } },
           },
         },
         items: {
@@ -114,10 +115,13 @@ export class AdminRecordsService {
       take: AUDIT_LIMIT,
     });
 
-    const { ratings, ...rest } = order;
+    const { ratings, diningSession, ...rest } = order;
+    const { bill, ...visit } = diningSession;
     const captured = order.payments.filter((payment) => REFUNDABLE.includes(payment.status));
     return {
       ...rest,
+      diningSession: visit,
+      bill,
       refundableAmount: refundableAmount(captured).toDecimalPlaces(2),
       rating: ratings[0] ?? null,
       audit: await withAuditActors(this.prisma, logs),

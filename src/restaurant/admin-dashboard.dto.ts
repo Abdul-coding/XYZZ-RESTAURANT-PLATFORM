@@ -31,6 +31,11 @@ export class AdminPageQueryDto extends AdminDateRangeQueryDto {
   @IsOptional() @Type(() => Number) @IsInt() @Min(1) @Max(100) size?: number;
 }
 
+export class OpenVisitsQueryDto extends AdminBranchQueryDto {
+  @ApiPropertyOptional({ format: 'uuid' })
+  @IsOptional() @IsUUID() tableId?: string;
+}
+
 export class AdminBillsQueryDto extends AdminPageQueryDto {
   @ApiPropertyOptional({ enum: PaymentIntentStatus })
   @IsOptional() @IsEnum(PaymentIntentStatus) status?: PaymentIntentStatus;

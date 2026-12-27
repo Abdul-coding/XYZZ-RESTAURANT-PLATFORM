@@ -31,7 +31,6 @@ function service(prisma: object, audit = { record: jest.fn() }) {
       { get: jest.fn() } as never,
       audit as never,
       {} as never,
-      {} as never,
       { publish: jest.fn() } as never,
     ),
   };

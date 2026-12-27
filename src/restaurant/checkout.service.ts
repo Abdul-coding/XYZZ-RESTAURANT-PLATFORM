@@ -1,9 +1,10 @@
 import {
   BadRequestException, ConflictException, Inject, Injectable,
-  NotFoundException, NotImplementedException, Optional,
+  NotFoundException, Optional,
 } from '@nestjs/common';
+import { ConfigService } from '@nestjs/config';
 import {
-  CollectionMethod, PaymentChannel, PaymentIntentStatus,
+  CollectionMethod, DiningSessionStatus, PaymentChannel, PaymentIntentStatus,
   PaymentStatus, Prisma, WaiterStatus,
 } from '../generated/prisma/client';
 import { randomUUID } from 'crypto';
@@ -12,9 +13,10 @@ import { AuditLogService } from './audit-log.service';
 import { EVENT_PUBLISHER, EventPublisher } from './event-publisher';
 import { RestaurantService } from './restaurant.service';
 import { WaiterAssignmentService } from './waiter-assignment.service';
-import { BillLine, mergeBillItems } from './session-bill';
+import { BillLine, ensureSessionBill, mergeBillItems } from './session-bill';
 import { AssistedOrderDto, CalculateCartDto, CartItemDto } from './restaurant.dto';
 import { CustomerService } from './customer.service';
+import { assertOnlinePaymentAvailable, DEMO_PROVIDER, verifyPaymentReference } from './payment-policy';
 import { assertActiveSession, lockActiveDiningSession } from './session-access';
 
 export type CreateIntentInput = CalculateCartDto & {
@@ -30,6 +32,7 @@ export class CheckoutService {
     private readonly restaurant: RestaurantService,
     private readonly audit: AuditLogService,
     @Inject(EVENT_PUBLISHER) private readonly events: EventPublisher,
+    private readonly config: ConfigService,
     @Optional() private readonly customers?: CustomerService,
   ) {}
 
@@ -88,6 +91,8 @@ export class CheckoutService {
       });
     }
 
+    if (dto.channel === PaymentChannel.ONLINE) assertOnlinePaymentAvailable(this.config);
+
     const cart = await this.restaurant.calculateCart(dto);
     const snapshot = dto.items.map(toBillLine) as Prisma.InputJsonValue;
 
@@ -143,7 +148,7 @@ export class CheckoutService {
           taxPercentage: cart.taxPercentage,
           taxAmount: cart.taxAmount,
           totalAmount: cart.total,
-          provider: 'DEMO',
+          provider: DEMO_PROVIDER,
         },
       });
     });
@@ -172,6 +177,7 @@ export class CheckoutService {
         branchId: bill.diningSession.branchId,
         items,
       });
+      const sessionBill = await ensureSessionBill(tx, bill.diningSessionId);
       const created = await tx.order.create({
         data: {
           diningSessionId: bill.diningSessionId,
@@ -200,6 +206,7 @@ export class CheckoutService {
           },
           payments: {
             create: {
+              billId: sessionBill.id,
               provider: method,
               providerReference: `${method.toLowerCase()}_${bill.id}`,
               amount: cart.total,
@@ -319,10 +326,16 @@ export class CheckoutService {
     if (!assignment || assignment.waiterStatus !== WaiterStatus.IDLE) {
       throw new BadRequestException('Only idle waiters can place assisted orders');
     }
-    const session = await this.restaurant.createSession({ tableId: dto.tableId });
+    const cart = await this.restaurant.calculateCart(dto);
+    // Join a visit only when it is this guest's own; never whichever one happens to be open at the table.
+    const guest = await this.customers.findExisting(dto);
+    const ownVisit = guest && await this.prisma.diningSession.findFirst({
+      where: { tableId: table.id, customerId: guest.id, status: DiningSessionStatus.ACTIVE },
+      orderBy: { startedAt: 'desc' },
+    });
+    const session = ownVisit ?? await this.restaurant.createSession({ tableId: dto.tableId });
     const identified = await this.customers.identify(session.id, dto, session.sessionToken);
     const customerId = identified.session.customerId ?? identified.customer.id;
-    const cart = await this.restaurant.calculateCart(dto);
     const bill = await this.prisma.$transaction(async (tx) => {
       await lockActiveDiningSession(tx, session.id);
       await this.waiterAssignment.assignSpecificWaiter(waiterId, table.branchId, tx);
@@ -345,11 +358,7 @@ export class CheckoutService {
   }
 
   async confirmOnline(intentId: string, paymentReference: string, token?: string) {
-    if (!paymentReference.startsWith('demo_pay_')) {
-      throw new NotImplementedException(
-        'Configure a signed Razorpay/Stripe webhook before using live online payment',
-      );
-    }
+    const provider = verifyPaymentReference(this.config, paymentReference);
     const intent = await this.prisma.paymentIntent.findUnique({
       where: { id: intentId },
       include: { diningSession: true },
@@ -366,6 +375,7 @@ export class CheckoutService {
     });
     const order = await this.prisma.$transaction(async (tx) => {
       await lockActiveDiningSession(tx, intent.diningSessionId);
+      const sessionBill = await ensureSessionBill(tx, intent.diningSessionId);
       const waiter = await this.waiterAssignment.assignWaiter(intent.diningSession.branchId, tx);
       const created = await tx.order.create({
         data: {
@@ -395,7 +405,8 @@ export class CheckoutService {
           },
           payments: {
             create: {
-              provider: intent.provider ?? 'DEMO',
+              billId: sessionBill.id,
+              provider,
               providerReference: paymentReference,
               amount: cart.total,
               status: PaymentStatus.SUCCESS,

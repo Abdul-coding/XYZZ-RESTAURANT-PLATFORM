@@ -585,6 +585,7 @@ export class AdminDashboardService {
           totalSpend: true,
           branch: { select: branchSelect },
           table: { select: { tableNumber: true } },
+          bill: { select: { id: true, billNumber: true } },
         },
       }),
       this.prisma.complaint.findMany({

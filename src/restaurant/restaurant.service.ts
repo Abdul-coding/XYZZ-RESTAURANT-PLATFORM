@@ -17,12 +17,16 @@ import {
   UpdateMenuItemDto,
   CreateUserDto, ListOrdersQueryDto, ListStaffQueryDto, RatingDto, TipDto,
 } from './restaurant.dto';
+import { assertBranchInScope } from './admin-scope';
 import { AuditLogService } from './audit-log.service';
 import { EVENT_PUBLISHER, EventPublisher } from './event-publisher';
 import { OPEN_ORDER_STATUSES, rollupOrderStatus } from './order-status';
-import { assertActiveSession, assertReadableSession, lockActiveDiningSession } from './session-access';
-import { SessionExpiryService } from './session-expiry.service';
+import {
+  assertActiveSession, assertReadableSession, lockActiveDiningSession, lockTable, releaseTableIfEmpty,
+} from './session-access';
+import { ensureSessionBill } from './session-bill';
 import { customerTableUrl, tableQrPng } from './table-qr';
+import { onlinePaymentOptions, verifyPaymentReference } from './payment-policy';
 import { WaiterAssignmentService } from './waiter-assignment.service';
 
 const money = (value: Decimal.Value) => new Decimal(value).toDecimalPlaces(2);
@@ -42,7 +46,6 @@ export class RestaurantService {
     private readonly config: ConfigService,
     private readonly audit: AuditLogService,
     private readonly waiterAssignment: WaiterAssignmentService,
-    private readonly sessions: SessionExpiryService,
     @Inject(EVENT_PUBLISHER) private readonly events: EventPublisher,
   ) {}
 
@@ -98,26 +101,21 @@ export class RestaurantService {
       where: { qrToken }, include: { branch: true },
     });
     if (!table || table.deletedAt || !table.branch.isActive) throw new NotFoundException('Invalid QR code');
-    const activeSession = await this.prisma.diningSession.findFirst({
-      where: { tableId: table.id, status: DiningSessionStatus.ACTIVE },
-      select: { id: true, status: true, sessionToken: true },
-    });
+    // Never say who else is at the table: every phone opens its own visit.
     return {
       branch: { id: table.branch.id, name: table.branch.name },
       table: { id: table.id, number: table.tableNumber },
-      activeSession,
+      payments: onlinePaymentOptions(this.config),
     };
   }
+  /** Always opens a new visit. A table can have several at once, one per phone. */
   async createSession(dto: CreateSessionDto) {
     return this.prisma.$transaction(async (tx) => {
+      await lockTable(tx, dto.tableId);
       const table = await tx.restaurantTable.findUnique({ where: { id: dto.tableId } });
       if (!table || table.deletedAt || table.status === TableStatus.OUT_OF_SERVICE) {
         throw new NotFoundException('Table unavailable');
       }
-      const existing = await tx.diningSession.findFirst({
-        where: { tableId: dto.tableId, status: DiningSessionStatus.ACTIVE },
-      });
-      if (existing) return existing;
       const session = await tx.diningSession.create({
         data: {
           tableId: table.id,
@@ -155,21 +153,20 @@ export class RestaurantService {
   }
   async closeSession(id: string, token?: string) {
     await this.requireSession(id, token);
-    const openOrders = await this.prisma.order.count({
-      where: { diningSessionId: id, status: { notIn: [OrderStatus.COMPLETED, OrderStatus.CANCELLED] } },
-    });
-    if (openOrders) throw new ConflictException('All orders must be completed before closing');
-    const pendingBills = await this.prisma.paymentIntent.count({
-      where: { diningSessionId: id, status: PaymentIntentStatus.PAYMENT_PENDING },
-    });
-    if (pendingBills) throw new ConflictException('Pay the pending table bill before closing');
     const session = await this.prisma.$transaction(async (tx) => {
+      await lockActiveDiningSession(tx, id);
+      const openOrders = await tx.order.count({
+        where: { diningSessionId: id, status: { notIn: [OrderStatus.COMPLETED, OrderStatus.CANCELLED] } },
+      });
+      if (openOrders) throw new ConflictException('All orders must be completed before closing');
+      const pendingBills = await tx.paymentIntent.count({
+        where: { diningSessionId: id, status: PaymentIntentStatus.PAYMENT_PENDING },
+      });
+      if (pendingBills) throw new ConflictException('Pay the pending table bill before closing');
       const closed = await tx.diningSession.update({
         where: { id }, data: { status: DiningSessionStatus.COMPLETED, endedAt: new Date() },
       });
-      await tx.restaurantTable.update({
-        where: { id: closed.tableId }, data: { status: TableStatus.AVAILABLE },
-      });
+      await releaseTableIfEmpty(tx, closed.tableId);
       await this.audit.record({
         action: 'SESSION_COMPLETED',
         resourceType: 'DiningSession',
@@ -178,7 +175,9 @@ export class RestaurantService {
       }, tx);
       return closed;
     });
-    this.events.publish(`session:${id}`, 'session.completed', { sessionId: id });
+    const payload = { sessionId: id, tableId: session.tableId, branchId: session.branchId, reason: 'CLOSED_BY_GUEST' };
+    this.events.publish(`session:${id}`, 'session.completed', payload);
+    this.events.publish(`floor:${session.branchId}`, 'session.completed', payload);
     return session;
   }
   menu(branchId: string) {
@@ -469,12 +468,6 @@ export class RestaurantService {
     const taxAmount = subtotal.mul(taxPercentage).div(100).toDecimalPlaces(2);
     return { lines, subtotal, taxPercentage, taxAmount, total: subtotal.add(taxAmount) };
   }
-  private verifyPayment(reference: string) {
-    if (this.config.get('PAYMENT_DEMO_MODE', 'false') === 'true' && reference.startsWith('demo_pay_')) return;
-    throw new NotImplementedException(
-      'Configure a signed Razorpay/Stripe webhook before disabling PAYMENT_DEMO_MODE',
-    );
-  }
   async createOrder(dto: CreateOrderDto, token?: string) {
     const session = await this.requireSession(dto.diningSessionId, token);
     if (!session.customerId) {
@@ -497,11 +490,12 @@ export class RestaurantService {
       });
     }
     if (session.branchId !== dto.branchId) throw new BadRequestException('Branch/session mismatch');
-    this.verifyPayment(dto.paymentReference);
+    const provider = verifyPaymentReference(this.config, dto.paymentReference);
     const cart = await this.calculateCart(dto);
     const order = await this.prisma.$transaction(async (tx) => {
       try {
         await lockActiveDiningSession(tx, session.id);
+        const bill = await ensureSessionBill(tx, session.id);
         const waiter = await this.waiterAssignment.assignWaiter(session.branchId, tx);
         const created = await tx.order.create({
           data: {
@@ -531,7 +525,8 @@ export class RestaurantService {
             },
             payments: {
               create: {
-                provider: dto.provider ?? 'DEMO',
+                billId: bill.id,
+                provider,
                 providerReference: dto.paymentReference,
                 amount: cart.total,
                 status: PaymentStatus.SUCCESS,
@@ -763,11 +758,6 @@ export class RestaurantService {
     if (!order.waiterId) throw new BadRequestException('No waiter assigned');
     return this.prisma.tip.create({ data: { ...dto, waiterId: order.waiterId } });
   }
-  private publishSessionCompleted(session: { id: string; tableId: string; branchId: string }) {
-    const payload = { sessionId: session.id, tableId: session.tableId, branchId: session.branchId, reason: 'ORDERS_SETTLED' };
-    this.events.publish(`session:${session.id}`, 'session.completed', payload);
-    this.events.publish(`floor:${session.branchId}`, 'session.completed', payload);
-  }
   private async authorizeFeedback(orderId: string, token?: string) {
     const order = await this.prisma.order.findUnique({
       where: { id: orderId },
@@ -816,11 +806,10 @@ export class RestaurantService {
         resourceId: orderId,
         metadata: { diningSessionId: order.diningSessionId },
       }, tx);
-      const settled = await this.sessions.settleSession(order.diningSessionId, tx);
-      return { updated, branchId: session?.branchId, settled };
+      // The visit stays open so the guest can order again; the quiet-period sweep closes it later.
+      return { updated, branchId: session?.branchId };
     });
     this.events.publish(`session:${order.diningSessionId}`, 'order.cancelled', cancelled.updated);
-    if (cancelled.settled) this.publishSessionCompleted(cancelled.settled);
     if (cancelled.branchId) this.events.publish(`kitchen:${cancelled.branchId}`, 'order.cancelled', cancelled.updated);
     if (order.waiterId) this.events.publish(`waiter:${order.waiterId}`, 'order.cancelled', cancelled.updated);
     return cancelled.updated;
@@ -868,14 +857,12 @@ export class RestaurantService {
         resourceId: orderId,
         metadata: { diningSessionId: order.diningSessionId, reason: dto.reason, note, source: 'STAFF' },
       }, tx);
-      const settled = await this.sessions.settleSession(order.diningSessionId, tx);
-      return { updated, settled };
+      return updated;
     });
-    this.events.publish(`session:${order.diningSessionId}`, 'order.cancelled', cancelled.updated);
-    if (cancelled.settled) this.publishSessionCompleted(cancelled.settled);
-    this.events.publish(`kitchen:${order.diningSession.branchId}`, 'order.cancelled', cancelled.updated);
-    if (order.waiterId) this.events.publish(`waiter:${order.waiterId}`, 'order.cancelled', cancelled.updated);
-    return cancelled.updated;
+    this.events.publish(`session:${order.diningSessionId}`, 'order.cancelled', cancelled);
+    this.events.publish(`kitchen:${order.diningSession.branchId}`, 'order.cancelled', cancelled);
+    if (order.waiterId) this.events.publish(`waiter:${order.waiterId}`, 'order.cancelled', cancelled);
+    return cancelled;
   }
 
   async myBranches(actor: { sub: string; role: UserRole }) {
@@ -1045,8 +1032,14 @@ export class RestaurantService {
     return user;
   }
 
-  async createUser(dto: CreateUserDto) {
+  async createUser(actor: { sub: string; role: UserRole }, dto: CreateUserDto) {
     const { password, branchId, ...user } = dto;
+    if (actor.role === UserRole.MANAGER && dto.role !== UserRole.CHEF && dto.role !== UserRole.WAITER) {
+      throw new ForbiddenException({
+        code: 'ROLE_NOT_ALLOWED',
+        message: 'Managers can only add chefs and waiters. Ask an admin to add managers or admins.',
+      });
+    }
     // Master design §6.9: Manager, Chef and Waiter belong to exactly one branch; Admin has none.
     if (dto.role === UserRole.ADMIN && branchId) {
       throw new BadRequestException({ code: 'ADMIN_NO_BRANCH', message: 'Admins are platform-wide and cannot be assigned to a branch' });
@@ -1054,20 +1047,36 @@ export class RestaurantService {
     if (dto.role !== UserRole.ADMIN && !branchId) {
       throw new BadRequestException({ code: 'BRANCH_REQUIRED', message: 'Manager, chef and waiter must belong to one branch' });
     }
-    return this.prisma.user.create({
-      data: {
-        ...user,
-        passwordHash: await hash(password, 12),
-        temporaryPassword: password,
-        assignments: branchId ? {
-          create: {
-            branchId,
-            waiterStatus: dto.role === UserRole.WAITER ? WaiterStatus.IDLE : undefined,
-            lastIdleAt: dto.role === UserRole.WAITER ? new Date() : undefined,
-          },
-        } : undefined,
-      },
-      select: { id: true, email: true, firstName: true, role: true },
+    if (actor.role === UserRole.MANAGER) {
+      await assertBranchInScope(this.prisma, actor, branchId, 'You can only add staff to your own branch');
+    }
+    const passwordHash = await hash(password, 12);
+    return this.prisma.$transaction(async (tx) => {
+      const created = await tx.user.create({
+        data: {
+          ...user,
+          passwordHash,
+          temporaryPassword: password,
+          assignments: branchId ? {
+            create: {
+              branchId,
+              waiterStatus: dto.role === UserRole.WAITER ? WaiterStatus.IDLE : undefined,
+              lastIdleAt: dto.role === UserRole.WAITER ? new Date() : undefined,
+            },
+          } : undefined,
+        },
+        select: { id: true, email: true, firstName: true, role: true },
+      });
+      if (actor.role === UserRole.MANAGER) {
+        await this.audit.record({
+          actorId: actor.sub,
+          action: 'STAFF_CREATED',
+          resourceType: 'User',
+          resourceId: created.id,
+          metadata: { role: created.role, branchId: branchId ?? null },
+        }, tx);
+      }
+      return created;
     });
   }
 

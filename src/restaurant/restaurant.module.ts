@@ -7,6 +7,7 @@ import { InMemoryEventPublisher } from './in-memory-event-publisher';
 import { WaiterAssignmentService } from './waiter-assignment.service';
 import { CustomerService } from './customer.service';
 import { CheckoutService } from './checkout.service';
+import { SessionVisitService } from './session-visit.service';
 import { SessionExpiryService } from './session-expiry.service';
 import { AdminDashboardController } from './admin-dashboard.controller';
 import { AdminDashboardService } from './admin-dashboard.service';
@@ -23,6 +24,7 @@ import { RefundService } from './refund.service';
     CustomerService,
     CheckoutService,
     SessionExpiryService,
+    SessionVisitService,
     AdminDashboardService,
     AdminRecordsService,
     AdminReportsService,
