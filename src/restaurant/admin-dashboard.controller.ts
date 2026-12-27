@@ -13,13 +13,14 @@ import {
   AdminAuditLogsQueryDto, AdminBillsQueryDto, AdminComplaintsQueryDto, AdminCustomersQueryDto,
   AdminDateRangeQueryDto, AdminPageQueryDto, AdminPaymentsQueryDto, AdminRatingsQueryDto,
   AdminTipsQueryDto, BlockCustomerDto, CreateOfferDto, CreateTaxConfigurationDto, FeedbackReportQueryDto,
-  OffersQueryDto, ReassignBillDto, ReportLimitQueryDto, ReportRangeQueryDto, SalesByItemQueryDto, SalesSummaryQueryDto, TaxConfigurationsQueryDto, UpdateBranchDto,
+  OffersQueryDto, OpenVisitsQueryDto, ReassignBillDto, ReportLimitQueryDto, ReportRangeQueryDto, SalesByItemQueryDto, SalesSummaryQueryDto, TaxConfigurationsQueryDto, UpdateBranchDto,
   UpdateComplaintDto, UpdateCustomerDto,
 } from './admin-dashboard.dto';
 import { AdminDashboardService } from './admin-dashboard.service';
 import { AdminRecordsService } from './admin-records.service';
 import { AdminReportsService } from './admin-reports.service';
 import { AdminSetupService } from './admin-setup.service';
+import { SessionVisitService } from './session-visit.service';
 
 @ApiTags('Admin Dashboard')
 @ApiBearerAuth('jwt')
@@ -33,6 +34,7 @@ export class AdminDashboardController {
     private readonly records: AdminRecordsService,
     private readonly setup: AdminSetupService,
     private readonly reports: AdminReportsService,
+    private readonly visits: SessionVisitService,
   ) {}
 
   @ApiOperation({ summary: 'Dashboard overview metrics' })
@@ -350,5 +352,34 @@ export class AdminDashboardController {
     @Req() req: StaffRequest,
   ) {
     return this.setup.updateBranch(req.user!, id, dto);
+  }
+
+  @ApiOperation({ summary: 'Open visits', description: 'Active visits with customer, bill number and amounts. Session tokens are never returned.' })
+  @ApiOkResponse({ type: ApiSuccessResponseDto })
+  @Get('dining-sessions')
+  openVisits(@Query() query: OpenVisitsQueryDto, @Req() req: StaffRequest) {
+    return this.visits.openVisits(req.user!, query);
+  }
+
+  @ApiOperation({
+    summary: 'Close a visit',
+    description: 'Ready orders are marked delivered. Refused while an order is still placed or cooking, or a payment is waiting.',
+  })
+  @ApiParam({ name: 'id', format: 'uuid' })
+  @ApiOkResponse({ type: ApiSuccessResponseDto })
+  @ApiNotFoundResponse({ type: ApiErrorResponseDto })
+  @ApiConflictResponse({ type: ApiErrorResponseDto })
+  @Patch('dining-sessions/:id/close')
+  closeVisit(@Param('id', ParseUUIDPipe) id: string, @Req() req: StaffRequest) {
+    return this.visits.closeVisit(req.user!, id);
+  }
+
+  @ApiOperation({ summary: 'One visit\'s bill' })
+  @ApiParam({ name: 'id', format: 'uuid' })
+  @ApiOkResponse({ type: ApiSuccessResponseDto })
+  @ApiNotFoundResponse({ type: ApiErrorResponseDto })
+  @Get('session-bills/:id')
+  sessionBill(@Param('id', ParseUUIDPipe) id: string, @Req() req: StaffRequest) {
+    return this.visits.adminBill(req.user!, id);
   }
 }

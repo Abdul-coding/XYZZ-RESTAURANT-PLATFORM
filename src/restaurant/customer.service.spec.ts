@@ -10,13 +10,19 @@ describe('CustomerService.identify', () => {
   };
 
   function service(prisma: object) {
-    return new CustomerService(prisma as never, { publish: jest.fn() } as never);
+    const client = {
+      $queryRaw: jest.fn().mockResolvedValue([{ status: 'ACTIVE' }]),
+      $transaction: jest.fn((fn: (tx: object) => Promise<unknown>): Promise<unknown> => fn(client)),
+      ...prisma,
+    };
+    return new CustomerService(client as never, { publish: jest.fn() } as never);
   }
 
   it('creates a customer and attaches them to the session', async () => {
     const prisma = {
       diningSession: {
         findUnique: jest.fn().mockResolvedValue(session),
+        findUniqueOrThrow: jest.fn().mockResolvedValue({ customerId: null }),
         update: jest.fn()
           .mockResolvedValueOnce(session)
           .mockResolvedValueOnce({ ...session, customerId: 'cust-1' }),
@@ -52,6 +58,7 @@ describe('CustomerService.identify', () => {
     const prisma = {
       diningSession: {
         findUnique: jest.fn().mockResolvedValue(session),
+        findUniqueOrThrow: jest.fn().mockResolvedValue({ customerId: null }),
         update: jest.fn()
           .mockResolvedValueOnce(session)
           .mockResolvedValueOnce({ ...session, customerId: 'cust-1' }),
@@ -119,5 +126,48 @@ describe('CustomerService.identify', () => {
       phone: '+919876543210',
       email: 'alex@xyzz.com',
     }, 'DST_token')).rejects.toBeInstanceOf(ConflictException);
+  });
+
+  describe('when the visit already belongs to a customer', () => {
+    const owner = { id: 'cust-1', phone: '+919876543210', email: 'alex@xyzz.com', isBlocked: false };
+    const owned = { ...session, customerId: 'cust-1' };
+
+    function visit(match: object | null, orders: number, pendingPayments = 0) {
+      return {
+        diningSession: {
+          findUnique: jest.fn().mockResolvedValue(owned),
+          findUniqueOrThrow: jest.fn().mockResolvedValue({ customerId: 'cust-1' }),
+          update: jest.fn().mockResolvedValue(owned),
+        },
+        customer: {
+          findFirst: jest.fn().mockResolvedValue(match),
+          create: jest.fn().mockResolvedValue({ id: 'cust-2' }),
+          update: jest.fn().mockResolvedValue(match),
+        },
+        order: { count: jest.fn().mockResolvedValue(orders) },
+        paymentIntent: { count: jest.fn().mockResolvedValue(pendingPayments) },
+      };
+    }
+    const someoneElse = { phone: '+911111111111', email: 'sam@xyzz.com' };
+
+    it.each([[1, 0], [0, 1]])('refuses another customer with %i orders and %i pending payments', async (orders, pending) => {
+      const prisma = visit(null, orders, pending);
+      await expect(service(prisma).identify('session-1', someoneElse, 'DST_token'))
+        .rejects.toMatchObject({ status: 409, response: { code: 'SESSION_CUSTOMER_LOCKED' } });
+      expect(prisma.customer.create).not.toHaveBeenCalled();
+    });
+
+    it('lets the same customer enter their details again', async () => {
+      const prisma = visit(owner, 2);
+      await expect(service(prisma).identify('session-1', owner, 'DST_token')).resolves.toBeDefined();
+    });
+
+    it('allows a different customer before anything is ordered', async () => {
+      const prisma = visit(null, 0);
+      await service(prisma).identify('session-1', someoneElse, 'DST_token');
+      expect(prisma.diningSession.update).toHaveBeenLastCalledWith({
+        where: { id: 'session-1' }, data: { customerId: 'cust-2' },
+      });
+    });
   });
 });

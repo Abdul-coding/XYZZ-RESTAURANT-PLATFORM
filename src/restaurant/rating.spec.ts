@@ -12,7 +12,7 @@ describe('RestaurantService.rating', () => {
 
   function service(rating: object) {
     const prisma = { order: { findUnique: jest.fn().mockResolvedValue(order) }, rating };
-    return new RestaurantService(prisma as never, {} as never, {} as never, {} as never, {} as never, {} as never);
+    return new RestaurantService(prisma as never, {} as never, {} as never, {} as never, {} as never);
   }
 
   it('saves a rating with a note on a completed visit', async () => {

@@ -1,11 +1,13 @@
 import {
   ConflictException, Inject, Injectable, Logger, OnModuleDestroy, OnModuleInit,
 } from '@nestjs/common';
-import { DiningSessionStatus, OrderStatus, PaymentIntentStatus, Prisma, TableStatus } from '../generated/prisma/client';
+import { DiningSessionStatus, OrderStatus, PaymentIntentStatus, Prisma } from '../generated/prisma/client';
 import { PrismaService } from '../database/prisma.service';
 import { AuditLogService } from './audit-log.service';
 import { EVENT_PUBLISHER, EventPublisher } from './event-publisher';
-import { EMPTY_SESSION_TIMEOUT_MS, lockActiveDiningSession, SETTLE_GRACE_MS } from './session-access';
+import {
+  EMPTY_SESSION_TIMEOUT_MS, lockActiveDiningSession, releaseTableIfEmpty, SETTLE_GRACE_MS,
+} from './session-access';
 
 const SWEEP_INTERVAL_MS = 60_000;
 
@@ -89,6 +91,7 @@ export class SessionExpiryService implements OnModuleInit, OnModuleDestroy {
         lastActiveAt: { lte: cutoff },
         AND: [
           { orders: { none: { completedAt: { gt: cutoff } } } },
+          { orders: { none: { cancelledAt: { gt: cutoff } } } },
           { orders: { some: {} } },
           { orders: { none: { status: { notIn: [OrderStatus.COMPLETED, OrderStatus.CANCELLED] } } } },
           { paymentIntents: { none: { status: PaymentIntentStatus.PAYMENT_PENDING } } },
@@ -108,7 +111,13 @@ export class SessionExpiryService implements OnModuleInit, OnModuleDestroy {
     return settled;
   }
 
-  async settleSession(sessionId: string, tx: Prisma.TransactionClient = this.prisma) {
+  async settleSession(sessionId: string, tx: Prisma.TransactionClient) {
+    try {
+      await lockActiveDiningSession(tx, sessionId);
+    } catch (error) {
+      if (error instanceof ConflictException) return null;
+      throw error;
+    }
     const session = await tx.diningSession.findUnique({ where: { id: sessionId } });
     if (!session || session.status !== DiningSessionStatus.ACTIVE) return null;
     const openOrders = await tx.order.count({
@@ -126,15 +135,7 @@ export class SessionExpiryService implements OnModuleInit, OnModuleDestroy {
       where: { id: sessionId },
       data: { status: DiningSessionStatus.COMPLETED, endedAt: new Date() },
     });
-    const anotherActiveSession = await tx.diningSession.count({
-      where: { tableId: session.tableId, status: DiningSessionStatus.ACTIVE, id: { not: sessionId } },
-    });
-    if (anotherActiveSession === 0) {
-      await tx.restaurantTable.updateMany({
-        where: { id: session.tableId, status: TableStatus.OCCUPIED },
-        data: { status: TableStatus.AVAILABLE },
-      });
-    }
+    await releaseTableIfEmpty(tx, session.tableId);
     await this.audit.record({
       action: 'SESSION_COMPLETED',
       resourceType: 'DiningSession',
@@ -165,20 +166,7 @@ export class SessionExpiryService implements OnModuleInit, OnModuleDestroy {
         where: { id: session.id },
         data: { status: DiningSessionStatus.CANCELLED, endedAt: new Date() },
       });
-      const anotherActiveSession = await tx.diningSession.count({
-        where: {
-          tableId: session.tableId,
-          status: DiningSessionStatus.ACTIVE,
-          id: { not: session.id },
-        },
-      });
-      const table = await tx.restaurantTable.findUnique({ where: { id: session.tableId } });
-      if (table?.status === TableStatus.OCCUPIED && anotherActiveSession === 0) {
-        await tx.restaurantTable.update({
-          where: { id: table.id },
-          data: { status: TableStatus.AVAILABLE },
-        });
-      }
+      await releaseTableIfEmpty(tx, session.tableId);
       await this.audit.record({
         action: 'SESSION_EXPIRED',
         resourceType: 'DiningSession',

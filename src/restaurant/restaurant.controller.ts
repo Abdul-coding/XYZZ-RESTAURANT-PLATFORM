@@ -22,6 +22,7 @@ import { EVENT_STREAM_PROVIDER, EventStreamProvider } from './event-publisher';
 import { RestaurantService } from './restaurant.service';
 import { CustomerService } from './customer.service';
 import { CheckoutService } from './checkout.service';
+import { SessionVisitService } from './session-visit.service';
 
 const token = (value?: string) => value;
 
@@ -32,6 +33,7 @@ export class RestaurantController {
     private readonly service: RestaurantService,
     private readonly customers: CustomerService,
     private readonly checkout: CheckoutService,
+    private readonly visits: SessionVisitService,
     @Inject(EVENT_STREAM_PROVIDER) private readonly events: EventStreamProvider,
   ) {}
 
@@ -97,13 +99,13 @@ export class RestaurantController {
     });
   }
 
-  @ApiOperation({ summary: 'Scan table QR token', description: 'Returns branch, table, and any active dining session for a QR token.' })
+  @ApiOperation({ summary: 'Scan table QR token', description: 'Returns the branch, the table and which online payments are available. Never returns anyone\'s dining session.' })
   @ApiParam({ name: 'qrToken', example: 'TBL_abc123' })
   @ApiOkResponse({ type: ApiSuccessResponseDto })
   @Public() @Get('table-session/:qrToken')
   scan(@Param('qrToken') qrToken: string) { return this.service.scanQr(qrToken); }
 
-  @ApiOperation({ summary: 'Create dining session', description: 'Creates or returns the active session for a table.' })
+  @ApiOperation({ summary: 'Create dining session', description: 'Opens a new private visit with its own token. A table can have several at once.' })
   @ApiBody({ type: CreateSessionDto })
   @ApiOkResponse({ type: ApiSuccessResponseDto })
   @ApiBadRequestResponse({ type: ApiErrorResponseDto })
@@ -142,6 +144,18 @@ export class RestaurantController {
   @Public() @Get('dining-sessions/:id/orders')
   sessionOrders(@Param('id') id: string, @Headers('x-session-token') value?: string) {
     return this.service.sessionOrders(id, token(value));
+  }
+
+  @ApiOperation({ summary: 'Get the visit\'s bill', description: 'Every order in the visit with one set of totals. Works for active and completed visits.' })
+  @ApiSecurity('session-token')
+  @ApiParam({ name: 'id', format: 'uuid' })
+  @ApiHeader({ name: 'X-Session-Token', required: true })
+  @ApiOkResponse({ type: ApiSuccessResponseDto })
+  @ApiUnauthorizedResponse({ type: ApiErrorResponseDto })
+  @Public() @Get('dining-sessions/:id/bill')
+  async sessionBill(@Param('id') id: string, @Headers('x-session-token') value?: string) {
+    await this.service.requireReadableSession(id, token(value));
+    return this.visits.sessionBill(id);
   }
 
   @ApiOperation({ summary: 'Get branch menu', description: 'Returns categories, available items, variants, and add-ons.' })
@@ -245,7 +259,7 @@ export class RestaurantController {
     return this.checkout.createIntent(dto, token(value));
   }
 
-  @ApiOperation({ summary: 'Confirm demo online payment and create the kitchen order' })
+  @ApiOperation({ summary: 'Confirm online payment and create the kitchen order', description: 'demo_pay_* references work only when PAYMENT_DEMO_MODE=true.' })
   @ApiSecurity('session-token')
   @ApiHeader({ name: 'X-Session-Token', required: true })
   @ApiBody({ type: ConfirmPaymentIntentDto })
@@ -266,7 +280,7 @@ export class RestaurantController {
     return this.checkout.cancelBill(id, { sessionToken: token(value) });
   }
 
-  @ApiOperation({ summary: 'Create paid order', description: 'Requires identified customer + X-Session-Token. Demo path: demo_pay_* reference. Prefer POST /payment-intents.' })
+  @ApiOperation({ summary: 'Create paid order', description: 'Requires identified customer + X-Session-Token. demo_pay_* references work only when PAYMENT_DEMO_MODE=true. Prefer POST /payment-intents.' })
   @ApiSecurity('session-token')
   @ApiHeader({ name: 'X-Session-Token', required: true })
   @ApiBody({ type: CreateOrderDto })
@@ -480,13 +494,13 @@ export class RestaurantController {
   }
 
   @ApiBearerAuth('jwt')
-  @ApiOperation({ summary: 'Create staff user', description: 'Admin-only staff user creation endpoint.' })
+  @ApiOperation({ summary: 'Create staff user', description: 'Admins can create any role. Managers can add chefs and waiters to their own branch only.' })
   @ApiBody({ type: CreateUserDto })
   @ApiOkResponse({ type: ApiSuccessResponseDto })
   @ApiUnauthorizedResponse({ type: ApiErrorResponseDto })
   @ApiForbiddenResponse({ type: ApiErrorResponseDto })
-  @Roles(UserRole.ADMIN) @Post('admin/users')
-  createUser(@Body() dto: CreateUserDto) { return this.service.createUser(dto); }
+  @Roles(UserRole.ADMIN, UserRole.MANAGER) @Post('admin/users')
+  createUser(@Body() dto: CreateUserDto, @Req() req: StaffRequest) { return this.service.createUser(req.user!, dto); }
 
   @ApiBearerAuth('jwt')
   @ApiOperation({ summary: 'Issue a new temporary password', description: 'Admin only. Replaces the sign-in password and stores the new temporary password so it can be revealed from the staff list. Accounts created before this field existed have no stored password to recover.' })

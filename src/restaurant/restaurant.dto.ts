@@ -194,9 +194,6 @@ export class CreateOrderDto extends CalculateCartDto {
 
   @ApiProperty({ example: 'demo_pay_abc123', minLength: 4 })
   @IsString() @MinLength(4) paymentReference!: string;
-
-  @ApiPropertyOptional({ example: 'DEMO', default: 'DEMO' })
-  @IsOptional() @IsString() provider?: string;
 }
 export class RatingDto {
   @ApiProperty({ format: 'uuid' })

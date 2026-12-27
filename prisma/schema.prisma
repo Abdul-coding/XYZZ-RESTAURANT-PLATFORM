@@ -204,6 +204,7 @@ model DiningSession {
   customer     Customer? @relation(fields: [customerId], references: [id])
   orders       Order[]
   paymentIntents PaymentIntent[]
+  bill         Bill?
   createdAt    DateTime @default(now())
   updatedAt    DateTime @updatedAt
   @@index([tableId, status])
@@ -412,9 +413,23 @@ model OrderItemAddon {
   @@map("order_item_addons")
 }
 
+/// One bill per visit. Its totals are calculated from orders, payments and refunds, never stored.
+model Bill {
+  id              String @id @default(uuid())
+  /// From the bill_number_seq sequence, shown as BILL-000001.
+  billNumber      String @unique
+  diningSessionId String @unique
+  diningSession   DiningSession @relation(fields: [diningSessionId], references: [id])
+  payments        Payment[]
+  createdAt       DateTime @default(now())
+  @@map("bills")
+}
+
 model Payment {
   id                String @id @default(uuid())
   orderId           String
+  /// Empty on payments made before bills existed.
+  billId            String?
   refundedByUserId  String?
   provider          String
   providerReference String @unique
@@ -425,11 +440,13 @@ model Payment {
   paidAt            DateTime?
   refundedAt        DateTime?
   order             Order @relation(fields: [orderId], references: [id])
+  bill              Bill? @relation(fields: [billId], references: [id])
   refundedBy        User? @relation("PaymentRefundActor", fields: [refundedByUserId], references: [id])
   refunds           Refund[]
   createdAt         DateTime @default(now())
   updatedAt         DateTime @updatedAt
   @@index([orderId, status])
+  @@index([billId])
   @@map("payments")
 }
 
